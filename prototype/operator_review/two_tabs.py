@@ -7,7 +7,7 @@ from pathlib import Path
 from test_factory_fixture import Client, REPO, create_server, git, run_worker, short_sha, test_revision_for
 
 HERE = Path(__file__).resolve().parent
-assert short_sha('HEAD') == 'f7298ecb1ba81058fca79c4f7567e83fe947b427', 'Use the pinned API worktree in README.md'
+assert short_sha('HEAD') == '4cb5e966e3cf2dc11bea60a5471c7546e61c1942', 'Use the pinned API worktree in README.md'
 base, code = map(short_sha, ['7d1cd99', '9c8d7cb'])
 path = 'prototype/shell_session/test_input_handoff.py'
 files = [{'path': path, 'content': git('show', f'{code}:{path}')}]
