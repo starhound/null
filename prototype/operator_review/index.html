@@ -1,6 +1,20 @@
 <!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Null / Operator review</title>
+<meta name="htmx-config" content='{"allowEval":false,"allowScriptTags":false,"includeIndicatorStyles":false,"historyCacheSize":0}'>
+<link rel="stylesheet" href="/review/xterm.css">
 <link rel="stylesheet" href="/review/panel.css">
-<header><b>∅ NULL / Operator review</b><a href="?">Review queue</a><span id="order"></span></header>
+<script defer src="/review/htmx.js"></script>
+<script defer src="/review/xterm.js"></script>
+<script defer src="/review/fit.js"></script>
+<script defer src="/review/webgl.js"></script>
+<script defer src="/review/terminal.js"></script>
+
+<header><b>∅ NULL / Factory</b><a href="?">Review queue</a><span id="order"></span></header>
+<section class="sessions"><small>LIVE SESSIONS</small>
+<div id="sessions" hx-get="/sessions" hx-trigger="load, refreshSessions from:body">Looking for agents…</div></section>
+<dialog id="dock" aria-labelledby="session-title">
+<div class="bar"><b id="session-title"></b><span id="connection" role="status"></span><button id="take" hidden>Take control</button><button id="expand">Expand</button><button id="detach">Detach</button></div>
+<div id="glass"></div><footer>Ctrl + Shift + D &nbsp; Detach &nbsp; / &nbsp; Esc goes to the TUI</footer>
+</dialog>
 <section><h1 id="state">Loading review…</h1><div role="alert" id="notice"></div></section>
 <section id="queue" hidden><label>State <select id="filter"></select></label><div id="items"></div><a id="next" hidden>Next page →</a></section>
 <main hidden><article><details open><summary>Candidate diff</summary><pre id="patch"></pre></details></article>

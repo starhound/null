@@ -29,6 +29,7 @@ const [url, first] = process.argv.slice(2);
    await page.click('#items a[href="?id=scanner"]');
    await ready(page,first);
   }));
+  await require('./terminal_test.cjs')(a,b);
   console.log('ready');
   const second = await new Promise(resolve=>process.stdin.once('data',d=>resolve(d.toString().trim())));
   process.stdin.pause();

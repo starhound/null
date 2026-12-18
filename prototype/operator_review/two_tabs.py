@@ -1,4 +1,7 @@
 """Run with the factory_runner directory on PYTHONPATH, playwright-core on NODE_PATH."""
+import asyncio
+from session_daemon import SessionDaemon
+import os
 import subprocess
 import sys
 import tempfile
@@ -35,9 +38,53 @@ with tempfile.TemporaryDirectory() as tmp:
         '/review/panel.css': ('text/css', (HERE / 'panel.css').read_bytes()),
     }
 
+    modules = Path(os.environ['NODE_PATH'])
+    for name, rel in {
+        'htmx.js': 'htmx.org/dist/htmx.min.js', 'xterm.js': '@xterm/xterm/lib/xterm.js',
+        'xterm.css': '@xterm/xterm/css/xterm.css', 'fit.js': '@xterm/addon-fit/lib/addon-fit.js',
+        'webgl.js': '@xterm/addon-webgl/lib/addon-webgl.js',
+    }.items():
+        mime = 'text/css' if name.endswith('.css') else 'text/javascript'
+        assets['/review/' + name] = (mime, (modules / rel).read_bytes())
+    assets['/review/terminal.js'] = ('text/javascript', (HERE / 'terminal.js').read_bytes())
+    # Test-only same-origin adapter: expose list and attach, not session creation.
+    loop = asyncio.new_event_loop()
+    daemon = SessionDaemon(allowed_origin=url)
+    threading.Thread(target=loop.run_forever, daemon=True).start()
+
+    async def start_vim():
+        return daemon.create_session({'session_id': 'vim', 'label': 'Vim', 'cwd': tmp,
+                                      'env': {'TERM': 'xterm-256color'},
+                                      'argv': ['vim', '-Z', '-Nu', 'NONE', '-i', 'NONE', '-n', '-X']})
+
+    asyncio.run_coroutine_threadsafe(start_vim(), loop).result(timeout=5)
+
+    async def handoff(sock, head):
+        reader = asyncio.StreamReader()
+        reader.feed_data(head)
+        protocol = asyncio.StreamReaderProtocol(reader)
+        transport, _ = await loop.create_connection(lambda: protocol, sock=sock)
+        class MeteredWriter(asyncio.StreamWriter):
+            sent = 0
+
+            def write(self, data):
+                super().write(data)
+                if data[:1] == b'\x82':  # daemon writes one complete binary frame per call
+                    self.sent += len(data) - {126: 4, 127: 10}.get(data[1], 2)
+
+        writer = MeteredWriter(transport, protocol, reader, loop)
+        await daemon.handle_conn(reader, writer)
+        if writer.sent:
+            print('Server binary payload bytes at detach:', writer.sent, flush=True)
+
     class Review(server.RequestHandlerClass):
         def do_GET(self):
             path = self.path.partition('?')[0]
+            if path in ('/sessions', '/sessions/vim/pty'):
+                self.close_connection = True
+                head = self.raw_requestline + str(self.headers).replace('\n', '\r\n').encode('latin1')
+                asyncio.run_coroutine_threadsafe(handoff(self.connection.dup(), head), loop).result(90)
+                return
             if path not in assets:
                 return super().do_GET()
             mime, data = assets[path]
@@ -96,5 +143,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert result['candidate']['run_id'] == 'third'
         print('PASS: stale 409; explicit approval; evidence_changed; replacement approved without rerun')
     finally:
+        loop.call_soon_threadsafe(daemon.shutdown)
+        loop.call_soon_threadsafe(loop.stop)
         server.shutdown()
         server.server_close()

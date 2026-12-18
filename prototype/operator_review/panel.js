@@ -96,7 +96,12 @@ async function queue(){
   const a=document.createElement('a');
   a.href='?id='+encodeURIComponent(item.work_order_id);
   const checks=item.required_checks_summary;
-  a.textContent=`${item.work_order_id} · ${item.repo} · ${item.candidate_sha.slice(0,10)} · ${checks.passed}/${checks.required} passed · ${checks.failed} failed · ${labels[item.approval_state]}${item.decision_reason && item.decision_reason!==item.approval_state?' · '+item.decision_reason.replaceAll('_',' '):''}`;
+  a.dataset.state=item.approval_state;
+  for(const value of [item.work_order_id,item.repo.split('/').pop(),item.candidate_sha.slice(0,10),
+   `${checks.passed}/${checks.required} passed · ${checks.failed} failed`,labels[item.approval_state]]){
+   const cell=document.createElement('span');cell.textContent=value;a.append(cell);
+  }
+  a.title=item.decision_reason?.replaceAll('_',' ')||item.repo;
   $('items').append(a);
  }
  if(!items.length) $('items').textContent='No matching work orders.';
