@@ -112,8 +112,34 @@ python3 session_daemon.py \
   Unauthenticated requests return `401`.
 - WebSocket upgrades require valid auth and, in product mode, the exact
   `Origin` header (`401 unauthorized` / `403 bad_origin` before 101).
+
+### Launcher bootstrap (one-use fragment code)
+
+- The launcher (which holds the bearer token) mints a code with
+  `POST /auth/bootstrap-code` (`Authorization: Bearer <token>` only; a browser
+  cookie session cannot mint codes). Response: `{code, expires_in, redirect:
+  "/review"}`; code is ≥32 base64url chars, default TTL 60 s (override with
+  `--bootstrap-ttl-seconds` for tests).
+- The daemon stores **only `sha256(code)` + expiry**, never the code itself.
+- `POST /auth/bootstrap` consumes the code atomically under a lock (pop before
+  issuing any cookie), with body `application/x-www-form-urlencoded`
+  `code=<code>` and the exact `Origin`. `code` in the query string is rejected
+  (`400 bad_request`). Wrong/missing `Origin` is rejected `403 bad_origin`
+  **without burning the code**; invalid/expired/replayed codes return
+  `403 bootstrap_invalid` / `403 bootstrap_expired` with no cookies.
+- Success is `303 See Other` with `Location: /review`, `HttpOnly;
+  SameSite=Strict` session cookie + CSRF cookie (same session store/TTL as
+  `/auth/session`). Concurrent replays of the same code race at the lock:
+  exactly one wins, the other gets `403 bootstrap_invalid`.
+- The product launch page (`/launch`) should keep `Referrer-Policy:
+  no-referrer` and CSP `connect-src 'self'; form-action 'none'`, strip the
+  fragment with `history.replaceState`, and submit via same-origin `fetch()`
+  POST (CORS mode preserves the real `Origin` even with `no-referrer`). The
+  reference daemon serves an authenticated minimal `GET /review` page so the
+  redirect can be followed locally; the product shell serves the real UI.
 - Sessions are daemon-memory and TTL-bound (12 h in the reference). Restarting
-  the daemon invalidates them; it is a loopback reference, not a TLS terminator.
+  the daemon invalidates them and pending bootstrap codes; it is a loopback
+  reference, not a TLS terminator.
 
 ## Interpreter notes
 
@@ -135,4 +161,7 @@ continues process state (N=1 then N=2); resize event changes live PTY size;
 observer input/resize rejected; `take_control` transfer; writer disconnect
 auto-promotes the observer; fixture loopback-only startup; product-mode startup
 refuses missing/insecurely-permissioned auth config; 401/403 gates for HTTP,
-CSRF, Origin, and WebSocket upgrades; cookie exchange and writer attach.
+CSRF, Origin, and WebSocket upgrades; cookie exchange and writer attach;
+bearer-only bootstrap-code minting; origin-preserving one-use redeem (303 to
+`/review` + HttpOnly cookie); query-string rejection; wrong-origin code not
+burned; concurrent replay exactly one winner; TTL expiry rejection.

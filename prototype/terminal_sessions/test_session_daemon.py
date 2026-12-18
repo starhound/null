@@ -12,6 +12,7 @@ import base64
 import contextlib
 import json
 import os
+import re
 import struct
 import subprocess
 import sys
@@ -20,6 +21,7 @@ import time
 import uuid
 from pathlib import Path
 from urllib import error, request
+from urllib.parse import urlencode
 
 HERE = Path(__file__).resolve().parent
 DAEMON = HERE / "session_daemon.py"
@@ -42,20 +44,38 @@ for line in sys.stdin:
 '''
 
 
+class _NoRedirect(request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D401
+        return None
+
+
 def http_call(
     url: str,
     method: str = "GET",
     payload: dict | None = None,
     headers: dict[str, str] | None = None,
+    *,
+    form: dict | None = None,
+    follow_redirects: bool = True,
 ) -> tuple[int, dict, dict]:
-    data = json.dumps(payload).encode() if payload is not None else None
-    merged = {"Content-Type": "application/json"} if data else {}
+    if form is not None:
+        data = urlencode(form).encode()
+        merged = {"Content-Type": "application/x-www-form-urlencoded"}
+    else:
+        data = json.dumps(payload).encode() if payload is not None else None
+        merged = {"Content-Type": "application/json"} if data else {}
     merged.update(headers or {})
     req = request.Request(url, data=data, method=method, headers=merged)
+    opener = request.build_opener(_NoRedirect) if not follow_redirects else None
     try:
-        with request.urlopen(req, timeout=5) as resp:
+        resp = opener.open(req, timeout=5) if opener is not None else request.urlopen(req, timeout=5)
+        with resp:
             raw = resp.read().decode()
-            return resp.status, json.loads(raw) if raw else {}, response_headers(resp.headers)
+            try:
+                body = json.loads(raw) if raw else {}
+            except json.JSONDecodeError:
+                body = {"raw": raw}
+            return resp.status, body, response_headers(resp.headers)
     except error.HTTPError as exc:
         raw = exc.read().decode()
         try:
@@ -513,7 +533,16 @@ async def test_auth_gate_and_loopback_only() -> list[str]:
         port = free_port()
         origin = f"http://127.0.0.1:{port}"
         with spawn_daemon(
-            ["--auth-mode", "product", "--token-file", str(token_file), "--allowed-origin", origin],
+            [
+                "--auth-mode",
+                "product",
+                "--token-file",
+                str(token_file),
+                "--allowed-origin",
+                origin,
+                "--bootstrap-ttl-seconds",
+                "1.5",
+            ],
             port=port,
         ) as (_proc, info):
             assert info["bind"] == "127.0.0.1" and info["auth"]["mode"] == "product"
@@ -601,6 +630,122 @@ async def test_auth_gate_and_loopback_only() -> list[str]:
             await ws.wait_control("attached", writer=True)
             await ws.close()
             notes.append("WebSocket handshake: no auth → 401; missing/wrong Origin → 403; cookie+same-origin → 101 + writer attach")
+
+            # --- launcher bootstrap code exchange ---
+            def mint():
+                return http_call(
+                    url + "/auth/bootstrap-code", "POST", headers={"Authorization": f"Bearer {token}"}
+                )
+
+            status, _, _ = await asyncio.to_thread(
+                lambda: http_call(url + "/auth/bootstrap-code", "POST")
+            )
+            assert status == 401
+            status, _, _ = await asyncio.to_thread(
+                lambda: http_call(
+                    url + "/auth/bootstrap-code", "POST", headers={"Cookie": cookie_header}
+                )
+            )
+            assert status == 401, "cookie session must not mint launch codes"
+            status, minted, _ = await asyncio.to_thread(mint)
+            assert status == 200 and re.fullmatch(r"[A-Za-z0-9_-]{32,128}", minted["code"]), (status, minted)
+            assert minted["expires_in"] == 1.5 and minted["redirect"] == "/review"
+            code = minted["code"]
+
+            for origin_hdr in ({}, {"Origin": "http://evil.example"}):
+                status, body, hdr = await asyncio.to_thread(
+                    lambda oh=origin_hdr: http_call(
+                        url + "/auth/bootstrap",
+                        "POST",
+                        form={"code": code},
+                        headers={"Content-Type": "application/x-www-form-urlencoded", **oh},
+                        follow_redirects=False,
+                    )
+                )
+                assert status == 403 and body.get("error") == "bad_origin", (status, body)
+                assert not hdr["_cookies"]
+
+            status, body, hdr = await asyncio.to_thread(
+                lambda: http_call(
+                    url + "/auth/bootstrap?code=leak",
+                    "POST",
+                    form={"code": code},
+                    headers={"Origin": origin},
+                    follow_redirects=False,
+                )
+            )
+            assert status == 400 and body.get("error") == "bad_request", (status, body)
+
+            status, body, hdr = await asyncio.to_thread(
+                lambda: http_call(
+                    url + "/auth/bootstrap",
+                    "POST",
+                    form={"code": code},
+                    headers={"Origin": origin},
+                    follow_redirects=False,
+                )
+            )
+            assert status == 303, (status, body)
+            assert hdr.get("location") == "/review"
+            cookies_b = hdr["_cookies"]
+            assert len(cookies_b) == 2 and any(
+                c.startswith("fnull_session=") and "HttpOnly" in c for c in cookies_b
+            ), cookies_b
+            assert all(code not in c for c in cookies_b)
+            boot_cookie = "; ".join(c.split(";", 1)[0] for c in cookies_b)
+            status, page, _ = await asyncio.to_thread(
+                lambda: http_call(url + "/review", headers={"Cookie": boot_cookie}, follow_redirects=False)
+            )
+            assert status == 200 and "Review" in page.get("raw", ""), (status, page)
+
+            status, body, hdr = await asyncio.to_thread(
+                lambda: http_call(
+                    url + "/auth/bootstrap",
+                    "POST",
+                    form={"code": code},
+                    headers={"Origin": origin},
+                    follow_redirects=False,
+                )
+            )
+            assert status == 403 and body.get("error") == "bootstrap_invalid" and not hdr["_cookies"]
+            notes.append(
+                "bootstrap: bearer-only mint; wrong/missing Origin 403 without burning code; "
+                "query-string code 400; one-use form POST → 303 /review + HttpOnly cookie; replay 403"
+            )
+
+            # Concurrent replay: exactly one 303 wins, the other 403.
+            status, minted2, _ = await asyncio.to_thread(mint)
+            assert status == 200
+            code2 = minted2["code"]
+
+            def redeem(c: str):
+                return http_call(
+                    url + "/auth/bootstrap",
+                    "POST",
+                    form={"code": c},
+                    headers={"Origin": origin},
+                    follow_redirects=False,
+                )
+
+            r1, r2 = await asyncio.gather(
+                asyncio.to_thread(redeem, code2), asyncio.to_thread(redeem, code2)
+            )
+            assert sorted([r1[0], r2[0]]) == [303, 403], (r1, r2)
+            winner, loser = (r1, r2) if r1[0] == 303 else (r2, r1)
+            assert len(winner[2]["_cookies"]) == 2 and not loser[2]["_cookies"]
+            assert loser[1].get("error") == "bootstrap_invalid", loser[1]
+            notes.append("concurrent replay of one code: one 303 + cookie, one 403 bootstrap_invalid (atomic consume)")
+
+            # Expiry: code past TTL is rejected and cannot be redeemed.
+            status, minted3, _ = await asyncio.to_thread(mint)
+            assert status == 200
+            await asyncio.sleep(1.65)
+            status, body, hdr = await asyncio.to_thread(redeem, minted3["code"])
+            assert status == 403 and body.get("error") == "bootstrap_expired" and not hdr["_cookies"], (
+                status,
+                body,
+            )
+            notes.append("bootstrap expiry: code rejected with 403 bootstrap_expired after TTL")
 
             status, _, _ = http_call(
                 url + "/sessions/s-auth-cookie",

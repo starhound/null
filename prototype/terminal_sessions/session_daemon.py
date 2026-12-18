@@ -75,6 +75,7 @@ REASONS = {
     200: "OK",
     201: "Created",
     204: "No Content",
+    303: "See Other",
     400: "Bad Request",
     401: "Unauthorized",
     403: "Forbidden",
@@ -159,6 +160,22 @@ def _http_response(status: int, payload: Any = None, extra_headers: list[tuple[s
         "Content-Type: application/json",
         f"Content-Length: {len(body)}",
         "Cache-Control: no-store",
+        "Connection: close",
+    ]
+    for name, value in extra_headers or []:
+        lines.append(f"{name}: {value}")
+    lines.extend(["", ""])
+    return "\r\n".join(lines).encode() + body
+
+
+def _html_response(status: int, body: bytes, extra_headers: list[tuple[str, str]] | None = None) -> bytes:
+    lines = [
+        f"HTTP/1.1 {status} {REASONS.get(status, 'Error')}",
+        "Content-Type: text/html; charset=utf-8",
+        f"Content-Length: {len(body)}",
+        "Cache-Control: no-store",
+        "Referrer-Policy: no-referrer",
+        "X-Content-Type-Options: nosniff",
         "Connection: close",
     ]
     for name, value in extra_headers or []:
@@ -576,6 +593,7 @@ class SessionDaemon:
         *,
         auth_mode: str = AUTH_FIXTURE,
         auth_token: str | None = None,
+        bootstrap_ttl_seconds: float = 60.0,
     ):
         self.sessions: dict[str, PtySession] = {}
         self.max_history_bytes = max_history_bytes
@@ -583,6 +601,10 @@ class SessionDaemon:
         self.auth_mode = auth_mode
         self.auth_token = auth_token
         self.auth_sessions: dict[str, dict[str, Any]] = {}
+        self.bootstrap_ttl_seconds = bootstrap_ttl_seconds
+        # Keys only: sha256 hex of one-use bootstrap codes -> {expires_at}.
+        self.bootstrap_codes: dict[str, dict[str, Any]] = {}
+        self.bootstrap_lock = asyncio.Lock()
 
     # -- auth gate -----------------------------------------------------------
     def auth_info(self) -> dict[str, Any]:
@@ -591,6 +613,7 @@ class SessionDaemon:
             "loopback_only": True,
             "bind": BIND_HOST,
             "origin_required": self.auth_mode == AUTH_PRODUCT,
+            "bootstrap_ttl_seconds": self.bootstrap_ttl_seconds,
         }
 
     @staticmethod
@@ -704,6 +727,104 @@ class SessionDaemon:
                 await writer.drain()
                 return
 
+            if path == "/auth/bootstrap-code" and method == "POST":
+                if self.auth_mode != AUTH_PRODUCT:
+                    writer.write(_http_response(400, {"error": "auth_not_enabled"}))
+                    await writer.drain()
+                    return
+                token = self._bearer(headers)
+                if token is None or self.auth_token is None or not hmac.compare_digest(token, self.auth_token):
+                    writer.write(_http_response(401, {"error": "unauthorized"}))
+                    await writer.drain()
+                    return
+                code = secrets.token_urlsafe(48)
+                key = hashlib.sha256(code.encode()).hexdigest()
+                now = time.time()
+                async with self.bootstrap_lock:
+                    # Store only the hash; never the code itself.
+                    for expired in [k for k, v in self.bootstrap_codes.items() if v["expires_at"] <= now]:
+                        self.bootstrap_codes.pop(expired, None)
+                    self.bootstrap_codes[key] = {"expires_at": now + self.bootstrap_ttl_seconds}
+                writer.write(
+                    _http_response(
+                        200,
+                        {
+                            "code": code,
+                            "expires_in": self.bootstrap_ttl_seconds,
+                            "redirect": "/review",
+                        },
+                    )
+                )
+                await writer.drain()
+                return
+
+            if path == "/auth/bootstrap" and method == "POST":
+                if self.auth_mode != AUTH_PRODUCT:
+                    writer.write(_http_response(400, {"error": "auth_not_enabled"}))
+                    await writer.drain()
+                    return
+                # Exact origin is checked BEFORE consuming so a wrong-origin
+                # attempt cannot burn another origin's code.
+                if not self._origin_ok(headers):
+                    writer.write(_http_response(403, {"error": "bad_origin"}))
+                    await writer.drain()
+                    return
+                if "code" in query:
+                    writer.write(_http_response(400, {"error": "bad_request", "detail": "code must be in POST body"}))
+                    await writer.drain()
+                    return
+                ctype = headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if ctype != "application/x-www-form-urlencoded":
+                    writer.write(_http_response(400, {"error": "bad_request", "detail": "form body required"}))
+                    await writer.drain()
+                    return
+                try:
+                    form = parse_qs(body.decode("utf-8"), keep_blank_values=True)
+                except UnicodeDecodeError:
+                    writer.write(_http_response(400, {"error": "bad_request"}))
+                    await writer.drain()
+                    return
+                code = (form.get("code") or [None])[0]
+                if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", code):
+                    writer.write(_http_response(403, {"error": "bootstrap_invalid"}))
+                    await writer.drain()
+                    return
+                key = hashlib.sha256(code.encode()).hexdigest()
+                now = time.time()
+                async with self.bootstrap_lock:
+                    entry = self.bootstrap_codes.get(key)
+                    if entry is None:
+                        failure: tuple[int, dict[str, Any]] | None = (403, {"error": "bootstrap_invalid"})
+                        sid = csrf = ""
+                    elif float(entry["expires_at"]) <= now:
+                        self.bootstrap_codes.pop(key, None)
+                        failure = (403, {"error": "bootstrap_expired"})
+                        sid = csrf = ""
+                    else:
+                        # Atomic one-use consume: pop before issuing anything;
+                        # a concurrent replay sees the code missing.
+                        self.bootstrap_codes.pop(key, None)
+                        sid, csrf = self._issue_session_cookie()
+                        failure = None
+                if failure is not None:
+                    writer.write(_http_response(failure[0], failure[1]))
+                    await writer.drain()
+                    return
+                max_age = SESSION_TTL_SECONDS
+                writer.write(
+                    _http_response(
+                        303,
+                        {"authenticated": True, "redirect": "/review"},
+                        extra_headers=[
+                            ("Location", "/review"),
+                            ("Set-Cookie", f"{SESSION_COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"),
+                            ("Set-Cookie", f"{CSRF_COOKIE}={csrf}; SameSite=Strict; Path=/; Max-Age={max_age}"),
+                        ],
+                    )
+                )
+                await writer.drain()
+                return
+
             auth = self._authenticate(headers)
             if auth is None:
                 writer.write(_http_response(401, {"error": "unauthorized"}))
@@ -718,6 +839,27 @@ class SessionDaemon:
                     writer.write(_http_response(403, {"error": "csrf_failed"}))
                     await writer.drain()
                     return
+
+            if path == "/review" and method == "GET":
+                html = (
+                    b"<!doctype html><html><head><meta charset=\"utf-8\">"
+                    b"<title>Null review</title></head><body>Review</body></html>"
+                )
+                writer.write(
+                    _html_response(
+                        200,
+                        html,
+                        extra_headers=[
+                            (
+                                "Content-Security-Policy",
+                                "default-src 'self'; object-src 'none'; base-uri 'none'; "
+                                "frame-ancestors 'none'; form-action 'none'; connect-src 'self'",
+                            )
+                        ],
+                    )
+                )
+                await writer.drain()
+                return
 
             if path == "/sessions" and method == "GET":
                 writer.write(_http_response(200, {"sessions": [s.view() for s in self.sessions.values()]}))
@@ -873,6 +1015,7 @@ async def amain(args: argparse.Namespace, auth_token: str | None = None) -> None
         allowed_origin=args.allowed_origin,
         auth_mode=args.auth_mode,
         auth_token=auth_token,
+        bootstrap_ttl_seconds=args.bootstrap_ttl_seconds,
     )
     server = await asyncio.start_server(daemon.handle_conn, BIND_HOST, args.port)
     port = server.sockets[0].getsockname()[1]
@@ -913,7 +1056,10 @@ def main() -> None:
     parser.add_argument("--allowed-origin", default=os.environ.get("FACTORY_ALLOWED_ORIGIN"))
     parser.add_argument("--auth-mode", choices=[AUTH_FIXTURE, AUTH_PRODUCT], default=AUTH_FIXTURE)
     parser.add_argument("--token-file", default=None)
+    parser.add_argument("--bootstrap-ttl-seconds", type=float, default=60.0)
     args = parser.parse_args()
+    if args.bootstrap_ttl_seconds <= 0:
+        parser.error("--bootstrap-ttl-seconds must be positive")
     auth_token: str | None = None
     if args.auth_mode == AUTH_PRODUCT:
         if not args.token_file:
