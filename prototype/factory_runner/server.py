@@ -29,25 +29,11 @@ from urllib.parse import parse_qs, urlparse
 _APPROVE_FIELDS = ("candidate_sha", "test_revision", "evidence_digest")
 
 
+from contract import canon as _canon, digest as _digest, checks_digest, test_revision_for
+
+
 def _now() -> float:
     return time.time()
-
-
-def _canon(obj: Any) -> str:
-    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-
-
-def _digest(obj: Any) -> str:
-    return "sha256:" + hashlib.sha256(_canon(obj).encode()).hexdigest()
-
-
-def checks_digest(checks: list[dict[str, Any]]) -> str:
-    return _digest(sorted(checks, key=lambda c: c["name"]))
-
-
-def test_revision_for(test_files: list[dict[str, str]]) -> str:
-    ordered = sorted(({"path": f["path"], "content": f["content"]} for f in test_files), key=lambda f: f["path"])
-    return _digest(ordered)
 
 
 class ApiError(Exception):

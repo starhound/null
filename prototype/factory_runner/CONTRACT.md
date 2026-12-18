@@ -180,8 +180,17 @@ never needs repository access. Optional `max_bytes` (default 262144).
 - Fixture owner: `prototype/factory_runner/server.py` implements the same
   routes for tests only and is deleted from product paths once the product
   handler passes the contract suite.
-- Contract tests become transport-level tests against `FACTORY_API_URL`:
-  lease fencing, approval tuple/revision/evidence transitions, request-changes
+- Contract tests are transport-level tests against `FACTORY_API_URL`: lease
+  fencing, approval tuple/revision/evidence transitions, request-changes
   preconditions + history, queue filters/reasons, diff binding/truncation.
+  Without `FACTORY_API_URL` the same suite starts `server.py` as the fixture;
+  with it, `server.py` is not imported and every request goes to the product
+  API (`FACTORY_API_TOKEN` optional Bearer auth; `FACTORY_FIXTURE_REPO` points
+  the work orders at a checkout containing the fixture commits;
+  `FACTORY_CONTRACT_RUN_TAG` makes ids collision-free for repeat runs). The
+  external API must expose the controller routes used for seeding
+  (`POST /work_orders`, `/work_orders/{id}/revisions`, `/work_orders/{id}/runs`)
+  in addition to the review/worker routes, and the workers must be able to read
+  the same-host repo path carried in the work order.
 - Any new review action gets a contract entry here and a failing contract test
   before either UI or handler ships it.

@@ -17,20 +17,32 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[1]
+REPO = Path(os.environ.get("FACTORY_FIXTURE_REPO") or HERE.parents[1]).resolve()
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 from client import ApiError, Client  # noqa: E402
-from server import create_server, test_revision_for  # noqa: E402
+from contract import test_revision_for  # noqa: E402
+
+# Optional external product API gate: when FACTORY_API_URL is set, the suite
+# runs against that base URL instead of spawning the local fixture server.
+FACTORY_API_URL = os.environ.get("FACTORY_API_URL", "").strip().rstrip("/")
+# Unique suffix keeps repeated runs against a persistent service collision-free.
+RUN_TAG = os.environ.get("FACTORY_CONTRACT_RUN_TAG") or uuid.uuid4().hex[:8]
+
+
+def _id(name: str) -> str:
+    return f"{name}-{RUN_TAG}"
 
 
 def git(*args: str) -> str:
@@ -44,7 +56,12 @@ def short_sha(rev: str) -> str:
 
 @contextlib.contextmanager
 def running_server(db_path: Path):
-    httpd, _ = create_server(db_path)
+    if FACTORY_API_URL:
+        yield FACTORY_API_URL
+        return
+    import server as fixture_server
+
+    httpd, _ = fixture_server.create_server(db_path)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     try:
@@ -141,7 +158,7 @@ def test_lease_fencing() -> list[str]:
             real_sha = short_sha("9c8d7cb")
             wo = client.create_work_order(
                 {
-                    "id": "wo-lease",
+                    "id": _id("wo-lease"),
                     "repo": str(REPO),
                     "baseline_sha": real_sha,
                     "candidate_sha": real_sha,
@@ -152,7 +169,7 @@ def test_lease_fencing() -> list[str]:
                     ],
                 }
             )
-            run_id = "run-lease-1"
+            run_id = _id("run-lease-1")
             client.create_run(wo["id"], {"run_id": run_id, "role": "candidate"})
 
             state_file = tdir / "worker_a.json"
@@ -221,18 +238,18 @@ def test_lease_fencing() -> list[str]:
             notes.append("stale worker-a token rejected for renew + submit (409 lease_lost); run stayed worker-b's result")
 
             # Live holder can renew; another worker still cannot steal it.
-            client.create_run(wo["id"], {"run_id": "run-lease-2", "role": "candidate"})
-            claim_c = client.claim("run-lease-2", "worker-c", 10.0)
+            client.create_run(wo["id"], {"run_id": _id("run-lease-2"), "role": "candidate"})
+            claim_c = client.claim(_id("run-lease-2"), "worker-c", 10.0)
             old_expiry = claim_c["lease_expires_at"]
-            renewed = client.renew("run-lease-2", "worker-c", claim_c["lease_token"], 30.0)
+            renewed = client.renew(_id("run-lease-2"), "worker-c", claim_c["lease_token"], 30.0)
             assert renewed["lease_expires_at"] > old_expiry
             assert_api_error(
-                lambda: client.renew("run-lease-2", "worker-d", claim_c["lease_token"], 10.0),
+                lambda: client.renew(_id("run-lease-2"), "worker-d", claim_c["lease_token"], 10.0),
                 status=409,
                 code="lease_lost",
             )
             assert_api_error(
-                lambda: client.claim("run-lease-2", "worker-d", 10.0), status=409, code="lease_active"
+                lambda: client.claim(_id("run-lease-2"), "worker-d", 10.0), status=409, code="lease_active"
             )
             notes.append("live lease renewal extends expiry and rejects wrong-holder/stale tokens")
     return notes
@@ -273,7 +290,7 @@ def test_approval_e2e_fixture() -> list[str]:
     with tempfile.TemporaryDirectory() as td:
         with running_server(Path(td) / "queue.db") as url:
             client = Client(url)
-            wo_id = "wo-null-scanner-regression"
+            wo_id = _id("wo-null-scanner-regression")
             wo = client.create_work_order(
                 {
                     "id": wo_id,
@@ -288,8 +305,8 @@ def test_approval_e2e_fixture() -> list[str]:
             assert wo["candidate_sha"] == candidate and wo["test_revision"] == rev_r1
 
             # ---- baseline run: pinned test R1 against baseline 7d1cd99 ----
-            client.create_run(wo_id, {"run_id": "baseline-r1", "role": "baseline"})
-            pb = run_worker(url, "baseline-r1", "baseline-worker")
+            client.create_run(wo_id, {"run_id": _id("baseline-r1"), "role": "baseline"})
+            pb = run_worker(url, _id("baseline-r1"), "baseline-worker")
             assert pb.returncode == 0, (pb.returncode, pb.stdout, pb.stderr)
             wo = client.get_work_order(wo_id)
             base = wo["baseline"]
@@ -304,8 +321,8 @@ def test_approval_e2e_fixture() -> list[str]:
             )
 
             # ---- candidate run R1: passes ----
-            client.create_run(wo_id, {"run_id": "candidate-r1", "role": "candidate"})
-            pc = run_worker(url, "candidate-r1", "candidate-worker")
+            client.create_run(wo_id, {"run_id": _id("candidate-r1"), "role": "candidate"})
+            pc = run_worker(url, _id("candidate-r1"), "candidate-worker")
             assert pc.returncode == 0, (pc.returncode, pc.stdout, pc.stderr)
             wo = client.get_work_order(wo_id)
             assert wo["candidate"] is not None and wo["candidate"]["status"] == "passed", wo["candidate"]
@@ -400,11 +417,11 @@ def test_approval_e2e_fixture() -> list[str]:
             notes.append("old-tab approval attempts rejected (test_revision_changed / evidence_stale / candidate_changed)")
 
             # ---- fresh candidate run under R2; candidate commit never changed ----
-            client.create_run(wo_id, {"run_id": "candidate-r2", "role": "candidate"})
-            pc2 = run_worker(url, "candidate-r2", "candidate-worker-2")
+            client.create_run(wo_id, {"run_id": _id("candidate-r2"), "role": "candidate"})
+            pc2 = run_worker(url, _id("candidate-r2"), "candidate-worker-2")
             assert pc2.returncode == 0, (pc2.returncode, pc2.stdout, pc2.stderr)
             wo = client.get_work_order(wo_id)
-            assert wo["candidate"]["run_id"] == "candidate-r2"
+            assert wo["candidate"]["run_id"] == _id("candidate-r2")
             assert wo["candidate"]["commit_sha"] == candidate, wo["candidate"]["commit_sha"]
             assert wo["candidate"]["status"] == "passed"
             ev2 = wo["evidence_digest"]
@@ -482,7 +499,7 @@ def test_evidence_replacement_and_retry() -> list[str]:
     with tempfile.TemporaryDirectory() as td:
         with running_server(Path(td) / "queue.db") as url:
             client = Client(url)
-            wo_id = "wo-null-evidence-change"
+            wo_id = _id("wo-null-evidence-change")
             client.create_work_order(
                 {
                     "id": wo_id,
@@ -496,8 +513,8 @@ def test_evidence_replacement_and_retry() -> list[str]:
             )
 
             # Run 1: E1 passes and is approved.
-            client.create_run(wo_id, {"run_id": "ev-e1", "role": "candidate"})
-            p1 = run_worker(url, "ev-e1", "ev-worker-1", env={"RUN_TOKEN": "alpha"})
+            client.create_run(wo_id, {"run_id": _id("ev-e1"), "role": "candidate"})
+            p1 = run_worker(url, _id("ev-e1"), "ev-worker-1", env={"RUN_TOKEN": "alpha"})
             assert p1.returncode == 0, (p1.returncode, p1.stdout, p1.stderr)
             wo = client.get_work_order(wo_id)
             e1 = wo["evidence_digest"]
@@ -516,10 +533,10 @@ def test_evidence_replacement_and_retry() -> list[str]:
             notes.append(f"E1 {e1[:19]}… passed and approved as #{approval_1}")
 
             # Run 2: same code + tests + output hashes -> identical evidence E1.
-            client.create_run(wo_id, {"run_id": "ev-identical", "role": "candidate"})
-            pi = run_worker(url, "ev-identical", "ev-worker-2", env={"RUN_TOKEN": "alpha"})
+            client.create_run(wo_id, {"run_id": _id("ev-identical"), "role": "candidate"})
+            pi = run_worker(url, _id("ev-identical"), "ev-worker-2", env={"RUN_TOKEN": "alpha"})
             assert pi.returncode == 0, (pi.returncode, pi.stdout, pi.stderr)
-            run_i = client.get_run("ev-identical")
+            run_i = client.get_run(_id("ev-identical"))
             assert run_i["status"] == "passed" and run_i["evidence_digest"] == e1, (
                 run_i["evidence_digest"],
                 e1,
@@ -534,13 +551,13 @@ def test_evidence_replacement_and_retry() -> list[str]:
             notes.append("identical retry (same E1 digest) kept approval #%d active, no history row added" % approval_1)
 
             # Run 3: same code + tests, different output -> evidence changed to E2.
-            client.create_run(wo_id, {"run_id": "ev-e2", "role": "candidate"})
-            p2 = run_worker(url, "ev-e2", "ev-worker-3", env={"RUN_TOKEN": "bravo"})
+            client.create_run(wo_id, {"run_id": _id("ev-e2"), "role": "candidate"})
+            p2 = run_worker(url, _id("ev-e2"), "ev-worker-3", env={"RUN_TOKEN": "bravo"})
             assert p2.returncode == 0, (p2.returncode, p2.stdout, p2.stderr)
             wo = client.get_work_order(wo_id)
             e2 = wo["evidence_digest"]
             assert e2 and e2 != e1, (e2, e1)
-            assert wo["candidate"]["run_id"] == "ev-e2" and wo["candidate"]["status"] == "passed"
+            assert wo["candidate"]["run_id"] == _id("ev-e2") and wo["candidate"]["status"] == "passed"
             assert wo["approval_state"] == "pending_review", wo["approval_state"]
             assert wo["current_approval_id"] is None
             hist = wo["approval_history"]
@@ -633,7 +650,7 @@ def test_request_changes_loop() -> list[str]:
         assert new_candidate != candidate
         with running_server(tdir / "queue.db") as url:
             client = Client(url)
-            wo_id = "wo-request-changes"
+            wo_id = _id("wo-request-changes")
             client.create_work_order(
                 {
                     "id": wo_id,
@@ -645,8 +662,8 @@ def test_request_changes_loop() -> list[str]:
                     "required_checks": [check],
                 }
             )
-            client.create_run(wo_id, {"run_id": "rc-e1", "role": "candidate"})
-            p = run_worker(url, "rc-e1", "rc-worker")
+            client.create_run(wo_id, {"run_id": _id("rc-e1"), "role": "candidate"})
+            p = run_worker(url, _id("rc-e1"), "rc-worker")
             assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
             wo = client.get_work_order(wo_id)
             e1 = wo["evidence_digest"]
@@ -737,8 +754,8 @@ def test_request_changes_loop() -> list[str]:
             assert old_cr["resolved_by_candidate_sha"] == new_candidate
             assert old_cr["comment"] == comment, "history keeps the request comment"
 
-            client.create_run(wo_id, {"run_id": "rc-e2", "role": "candidate"})
-            p2 = run_worker(url, "rc-e2", "rc-worker-2")
+            client.create_run(wo_id, {"run_id": _id("rc-e2"), "role": "candidate"})
+            p2 = run_worker(url, _id("rc-e2"), "rc-worker-2")
             assert p2.returncode == 0, (p2.returncode, p2.stdout, p2.stderr)
             wo = client.get_work_order(wo_id)
             assert wo["approval_state"] == "pending_review", wo["approval_state"]
@@ -764,7 +781,7 @@ def test_request_changes_loop() -> list[str]:
             )
 
             # Failed evidence is valid for request-changes (approve still requires passed).
-            fail_wo = "wo-request-changes-failed"
+            fail_wo = _id("wo-request-changes-failed")
             client.create_work_order(
                 {
                     "id": fail_wo,
@@ -776,8 +793,8 @@ def test_request_changes_loop() -> list[str]:
                     "required_checks": [check],
                 }
             )
-            client.create_run(fail_wo, {"run_id": "rc-fail", "role": "candidate"})
-            pf = run_worker(url, "rc-fail", "rc-worker-fail")
+            client.create_run(fail_wo, {"run_id": _id("rc-fail"), "role": "candidate"})
+            pf = run_worker(url, _id("rc-fail"), "rc-worker-fail")
             assert pf.returncode == 0, (pf.returncode, pf.stdout, pf.stderr)
             fwo = client.get_work_order(fail_wo)
             failed_digest = fwo["evidence_digest"]
@@ -837,7 +854,7 @@ def test_review_queue_and_diff() -> list[str]:
     with tempfile.TemporaryDirectory() as td:
         with running_server(Path(td) / "queue.db") as url:
             client = Client(url)
-            wo_id = "wo-queue-diff"
+            wo_id = _id("wo-queue-diff")
             client.create_work_order(
                 {
                     "id": wo_id,
@@ -869,29 +886,32 @@ def test_review_queue_and_diff() -> list[str]:
             )
 
             # Queue default pending_review; reasons update with evidence transitions.
-            assert client.review_queue()["items"] == []
-            client.create_run(wo_id, {"run_id": "qd-e1", "role": "candidate"})
-            p1 = run_worker(url, "qd-e1", "qd-worker-1", env={"RUN_TOKEN": "alpha"})
+            assert wo_id not in [i["work_order_id"] for i in client.review_queue(limit=200)["items"]]
+            client.create_run(wo_id, {"run_id": _id("qd-e1"), "role": "candidate"})
+            p1 = run_worker(url, _id("qd-e1"), "qd-worker-1", env={"RUN_TOKEN": "alpha"})
             assert p1.returncode == 0, (p1.returncode, p1.stdout, p1.stderr)
             wo = client.get_work_order(wo_id)
             e1 = wo["evidence_digest"]
-            q = client.review_queue()
-            assert len(q["items"]) == 1 and q["next_cursor"] is None
-            item = q["items"][0]
-            assert item["work_order_id"] == wo_id
+            q = client.review_queue(limit=200)
+            item = [i for i in q["items"] if i["work_order_id"] == wo_id][0]
             assert item["evidence_digest"] == e1
             assert item["decision_reason"] is None, item
             assert item["required_checks_summary"] == {"required": 1, "passed": 1, "failed": 0}
-            assert client.review_queue(approval_state="changes_requested")["items"] == []
+            assert wo_id not in [
+                i["work_order_id"]
+                for i in client.review_queue(approval_state="changes_requested", limit=200)["items"]
+            ]
             notes.append("queue default lists pending_review item with evidence_digest and decision_reason null (first review)")
 
-            client.create_run(wo_id, {"run_id": "qd-e2", "role": "candidate"})
-            p2 = run_worker(url, "qd-e2", "qd-worker-2", env={"RUN_TOKEN": "bravo"})
+            client.create_run(wo_id, {"run_id": _id("qd-e2"), "role": "candidate"})
+            p2 = run_worker(url, _id("qd-e2"), "qd-worker-2", env={"RUN_TOKEN": "bravo"})
             assert p2.returncode == 0, (p2.returncode, p2.stdout, p2.stderr)
             wo = client.get_work_order(wo_id)
             e2 = wo["evidence_digest"]
             assert e2 != e1 and wo["approval_state"] == "pending_review"
-            item = client.review_queue()["items"][0]
+            item = [
+                i for i in client.review_queue(limit=200)["items"] if i["work_order_id"] == wo_id
+            ][0]
             assert item["evidence_digest"] == e2
             assert item["decision_reason"] == "evidence_changed", item
             assert_api_error(
@@ -899,13 +919,21 @@ def test_review_queue_and_diff() -> list[str]:
             )
             notes.append("replaced evidence keeps item in default queue with decision_reason evidence_changed + new digest")
 
-            # Queue pagination/filter edge.
+            # Queue pagination/filter edge (scoped to this work order for shared services).
             client.approve(wo_id, {"candidate_sha": candidate, "test_revision": rev, "evidence_digest": e2})
-            assert client.review_queue()["items"] == []
-            approved_q = client.review_queue(approval_state="pending_review,approved")
-            assert len(approved_q["items"]) == 1 and approved_q["items"][0]["approval_state"] == "approved"
+            assert wo_id not in [i["work_order_id"] for i in client.review_queue(limit=200)["items"]]
+            approved_q = client.review_queue(approval_state="pending_review,approved", limit=200)
+            approved_items = [i for i in approved_q["items"] if i["work_order_id"] == wo_id]
+            assert len(approved_items) == 1 and approved_items[0]["approval_state"] == "approved"
             page = client.review_queue(approval_state="pending_review,approved", limit=1)
-            assert len(page["items"]) == 1 and page["next_cursor"] is None
+            assert len(page["items"]) == 1
+            if page["next_cursor"] is not None:
+                page2 = client.review_queue(
+                    approval_state="pending_review,approved", limit=1, cursor=page["next_cursor"]
+                )
+                assert len(page2["items"]) == 1
+            else:
+                assert client.review_queue(approval_state="pending_review,approved", limit=1)["items"] == page["items"]
     return notes
 
 

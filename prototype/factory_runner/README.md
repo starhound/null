@@ -18,12 +18,31 @@ The queue schema here is a small reference implementation of the contract —
   - `POST /work_orders/{id}/runs` (`role: baseline|candidate`)
   - `POST /work_orders/{id}/approve`
   - `POST /runs/{id}/claim`, `/renew`, `/submit`; `GET /runs/{id}`
-- `client.py` — HTTP client (workers never import SQLite).
+- `client.py` — HTTP client (workers never import SQLite). Sends optional
+  `Authorization: Bearer $FACTORY_API_TOKEN`.
+- `contract.py` — pure canonicalization helpers (`test_revision_for`,
+  checks digest); no server import, so tests can run against an external API.
 - `worker.py` — claim → renew heartbeat while running → materialize commit
   (`git archive`, clean temp dir) → overlay pinned test files → run required
   checks → submit result + evidence digest. A lost lease aborts without submit.
 - `test_factory_fixture.py` — runnable acceptance fixture (stdlib only):
-  `python3 test_factory_fixture.py`.
+
+  ```sh
+  python3 test_factory_fixture.py                      # spins local fixture server
+  FACTORY_API_URL=http://127.0.0.1:PORT \
+    python3 test_factory_fixture.py                    # gates an external product API
+  ```
+
+  Optional env: `FACTORY_API_TOKEN` (Bearer auth), `FACTORY_FIXTURE_REPO`
+  (checkout containing the Null regression commits `7d1cd99` / `9c8d7cb` /
+  `7418f9b`; the work order's `repo` field points here), and
+  `FACTORY_CONTRACT_RUN_TAG` (default random suffix; every work-order and run
+  id is tagged so reruns against a persistent service don't collide). When
+  `FACTORY_API_URL` is set the suite never imports/starts `server.py`; it seeds
+  through the same controller routes (`POST /work_orders`, `/revisions`,
+  `/runs`) as the local run, so the product handler gated by it must expose
+  those routes too. The service and worker share the same host filesystem
+  because workers run `git archive` against the work order's repo path.
 
 ## Lease contract (what the runner relies on)
 
