@@ -55,6 +55,15 @@ Session view: `session_id`, `label`, `argv`, `cwd`, `run_id`,
   automatically (`control_granted`); with no clients left, writer is `null`.
 - The lease is connection-bound, not a timer. A disconnected tab cannot write;
   the PTY and its process keep running until the session exits or is deleted.
+- **Writer lease gates input and resize only — never output.** Every attached
+  client (writer or observer) receives every PTY output byte frame; the daemon
+  broadcasts to all clients, and the test asserts writer/observer buffers are
+  byte-for-byte identical after a handoff. The browser `onmessage` binary
+  handler must therefore be unconditional (do not wrap `xterm.write` in
+  `if (isWriter)` or pause it on `control_revoked`); `control_revoked` only
+  disables local keyboard input and resize. After a handoff, log frames at
+  three layers: daemon WS send, browser WS receive, `xterm.buffer.active`
+  contents in each tab.
 
 ## Browser wiring (for the htmx panel)
 

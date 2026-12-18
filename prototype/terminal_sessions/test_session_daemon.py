@@ -332,6 +332,13 @@ async def test_writer_lease() -> list[str]:
         assert s["writer_client_id"] == "tabB", s
         await b.send_binary(b"fromB2\n")
         await b.wait_output(b"N=2 GOT=fromB2")
+        await a.wait_output(b"N=2 GOT=fromB2")
+        await asyncio.sleep(0.05)
+        assert bytes(a.output) == bytes(b.output), (
+            "writer and observer must receive the identical PTY byte stream after handoff",
+            bytes(a.output),
+            bytes(b.output),
+        )
         await a.send_binary(b"ignored\n")
         await a.wait_control("error", code="not_writer")
         await a.send_text({"type": "resize", "cols": 120, "rows": 50})
