@@ -7,6 +7,7 @@ from pathlib import Path
 from test_factory_fixture import Client, REPO, create_server, git, run_worker, short_sha, test_revision_for
 
 HERE = Path(__file__).resolve().parent
+assert short_sha('HEAD') == '0a5c9c1c37d3da7a5e13f46ba4eaca9475867edd', 'Use the pinned API worktree in README.md'
 base, code = map(short_sha, ['7d1cd99', '9c8d7cb'])
 path = 'prototype/shell_session/test_input_handoff.py'
 files = [{'path': path, 'content': git('show', f'{code}:{path}')}]
@@ -59,15 +60,24 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert second and second != first
                 browser.stdin.write(second + '\n')
                 browser.stdin.flush()
+                assert browser.stdout.readline().strip() == 'approved'
+                approved = client.get_work_order('scanner')
+                assert [x['evidence_digest'] for x in approved['approval_history']] == [second]
+                third = run('candidate', 'third')
+                pending = client.get_work_order('scanner')
+                assert pending['approval_state'] == 'pending_review' and third != second
+                assert pending['approval_history'][0]['superseded_for']['evidence_digest'] == third
+                browser.stdin.write(third + '\n')
+                browser.stdin.flush()
                 assert browser.wait(timeout=40) == 0
             finally:
                 if browser.poll() is None:
                     browser.kill()
         result = client.get_work_order('scanner')
         assert result['approval_state'] == 'approved'
-        assert [x['evidence_digest'] for x in result['approval_history']] == [second]
-        assert result['candidate']['run_id'] == 'second'
-        print('PASS: stale 409, no automatic approval, one approval on second run:', first, '->', second)
+        assert [x['evidence_digest'] for x in result['approval_history']] == [second, third]
+        assert result['candidate']['run_id'] == 'third'
+        print('PASS: stale 409; explicit approval; evidence_changed; replacement approved without rerun')
     finally:
         server.shutdown()
         server.server_close()

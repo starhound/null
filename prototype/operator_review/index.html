@@ -39,7 +39,13 @@ async function load(message='') {
   $('checks').textContent=w.required_checks.map(x=>x.name+' · '+x.status).join(' / ');
   $('output').textContent=(c?.result?.checks||[]).map(x=>x.output_tail).join('\n');
   $('baseline').textContent=w.baseline?`${w.baseline.commit_sha} · ${w.baseline.status} · tests ${w.baseline.test_revision}`:'Not run';
-  $('history').textContent=w.approval_history.map(a=>`${a.evidence_digest} · ${a.supersession_reason||a.state}`).join(' / ')||'No decisions';
+  const replaced=passed && w.approval_state==='pending_review' && w.approval_history.some(a=>
+    a.supersession_reason==='evidence_changed' && a.superseded_for?.evidence_digest===evidence_digest);
+  if(replaced) $('notice').textContent=[message,'Checks reran; review the new results. (evidence_changed)'].filter(Boolean).join(' ');
+  $('history').textContent=w.approval_history.map(a=>{
+   const next=a.superseded_for?.evidence_digest;
+   return `${a.supersession_reason||a.state} · ${a.evidence_digest}${next?' → '+next:''}`;
+  }).join(' / ')||'No decisions';
   $('patch').replaceChildren();
   const diff=await fetch('/diff/'+w.baseline_sha+'/'+candidate_sha,{cache:'no-store'});
   if(!diff.ok) throw Error('Diff unavailable');
