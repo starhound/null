@@ -90,3 +90,20 @@ The queue schema here is a small reference implementation of the contract —
    `approval_state: pending_review` (no re-execution needed). Approving E1
    returns `409 evidence_stale`; approving E2 succeeds as approval #2; both
    approvals remain in history with their respective reasons.
+4. **Request-changes loop:** pins `changes_requested` in `approval_state` and
+   `changes_requested` as a supersession reason. Blank/too-long comments → 400
+   without state change; request-changes on an approved tuple records the
+   comment, supersedes the approval with reason `changes_requested`, keeps
+   evidence valid; stale-tab clicks → 409; a fresh candidate revision resolves
+   the open request, passes checks, moves to `pending_review` with
+   `decision_reason: candidate_changed`, and is approvable as #2 while the old
+   comment stays in `change_requests` history. Failed fresh evidence: approve →
+   409 `fresh_evidence_required`, request-changes accepted and evidence digest
+   preserved.
+5. **Queue + diff contract:** default `GET /review/queue` lists
+   `pending_review` items with `evidence_digest`, `decision_reason` (`null`
+   first review, `evidence_changed` after E1→E2), required-checks summary;
+   filter/state validation and pagination; `GET /work_orders/{id}/diff` returns
+   a unified diff bound to baseline/candidate, file statuses, explicit
+   `max_bytes` truncation metadata, and a full-diff `diff_sha256` that is
+   unchanged by truncation.

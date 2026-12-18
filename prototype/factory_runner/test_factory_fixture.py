@@ -580,12 +580,332 @@ def test_evidence_replacement_and_retry() -> list[str]:
     return notes
 
 
+def make_successor_commit(parent: str, dest: Path, message: str) -> str:
+    """Create a new commit with the same tree as parent in a throwaway shared clone."""
+    subprocess.run(
+        ["git", "clone", "-q", "--shared", str(REPO), str(dest)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    tree = git_in(dest, "rev-parse", f"{parent}^{{tree}}")
+    return git_in(
+        dest,
+        "-c",
+        "user.name=Factory Fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "commit-tree",
+        tree,
+        "-p",
+        parent,
+        "-m",
+        message,
+    )
+
+
+def git_in(repo: Path, *args: str) -> str:
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+    return proc.stdout.strip()
+
+
+def test_request_changes_loop() -> list[str]:
+    """Pin changes_requested state + supersession reason and the feedback loop."""
+    notes: list[str] = []
+    candidate = short_sha("9c8d7cb")
+    baseline = short_sha("7d1cd99")
+    test_path = "prototype/shell_session/test_input_handoff.py"
+    test_content = git("show", f"{candidate}:{test_path}")
+    files = [{"path": test_path, "content": test_content}]
+    rev = test_revision_for(files)
+    argv = [
+        sys.executable,
+        "-c",
+        "import sys; sys.path.insert(0, '.'); import test_input_handoff as t; "
+        "t.test_scanner_preserves_other_osc(); print('SCANNER_TEST_OK')",
+    ]
+    check = {"name": "scanner_preserves_other_osc", "cwd": "prototype/shell_session", "argv": argv, "timeout": 30}
+
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        rev_repo = tdir / "rev_repo"
+        new_candidate = make_successor_commit(candidate, rev_repo, "Apply operator feedback")
+        assert new_candidate != candidate
+        with running_server(tdir / "queue.db") as url:
+            client = Client(url)
+            wo_id = "wo-request-changes"
+            client.create_work_order(
+                {
+                    "id": wo_id,
+                    "repo": str(rev_repo),
+                    "baseline_sha": baseline,
+                    "candidate_sha": candidate,
+                    "test_files": files,
+                    "test_revision": rev,
+                    "required_checks": [check],
+                }
+            )
+            client.create_run(wo_id, {"run_id": "rc-e1", "role": "candidate"})
+            p = run_worker(url, "rc-e1", "rc-worker")
+            assert p.returncode == 0, (p.returncode, p.stdout, p.stderr)
+            wo = client.get_work_order(wo_id)
+            e1 = wo["evidence_digest"]
+            assert wo["approval_state"] == "pending_review" and wo["decision_reason"] is None
+            approved = client.approve(wo_id, {"candidate_sha": candidate, "test_revision": rev, "evidence_digest": e1})
+            approval_1 = approved["approval_id"]
+            wo = client.get_work_order(wo_id)
+            assert wo["approval_state"] == "approved" and wo["decision_reason"] is None
+            notes.append(f"candidate E1 approved as #{approval_1}")
+
+            # Comment validation: missing/blank/too-long rejected without state change.
+            for bad, error in [
+                ({}, "comment_required"),
+                ({"comment": "   "}, "comment_required"),
+                ({"comment": "x" * 4001}, "comment_invalid"),
+            ]:
+                payload = {"candidate_sha": candidate, "test_revision": rev, "evidence_digest": e1, **bad}
+                assert_api_error(
+                    lambda p=payload: client.request_changes(wo_id, p), status=400, code=error
+                )
+            assert client.get_work_order(wo_id)["approval_state"] == "approved"
+
+            # Request changes on the approved tuple: state transition + supersession reason.
+            comment = "Please split the OSC fix into its own commit and add the ST-terminator test."
+            resp = client.request_changes(
+                wo_id,
+                {"candidate_sha": candidate, "test_revision": rev, "evidence_digest": e1, "comment": comment},
+            )
+            decision = resp["decision"]
+            assert decision["kind"] == "request_changes" and decision["comment"] == comment
+            wo = resp["work_order"]
+            assert wo["approval_state"] == "changes_requested", wo["approval_state"]
+            assert wo["decision_reason"] == "changes_requested"
+            assert wo["evidence_digest"] == e1, "evidence stays valid through request-changes"
+            assert wo["current_approval_id"] is None
+            hist = wo["approval_history"]
+            assert len(hist) == 1
+            assert hist[0]["id"] == approval_1 and hist[0]["state"] == "superseded"
+            assert hist[0]["supersession_reason"] == "changes_requested", hist[0]
+            assert hist[0]["candidate_sha"] == candidate and hist[0]["evidence_digest"] == e1
+            cr = wo["change_request"]
+            assert cr is not None and cr["comment"] == comment and cr["resolved_at"] is None
+            assert cr["candidate_sha"] == candidate and cr["evidence_digest"] == e1
+            assert len(wo["change_requests"]) == 1
+            notes.append(
+                "approved tuple + request_changes → state changes_requested, approval #%d superseded "
+                "(reason changes_requested), comment + evidence preserved" % approval_1
+            )
+
+            # Queue membership: changes_requested is not in default pending_review queue.
+            default_q = client.review_queue()
+            assert wo_id not in [i["work_order_id"] for i in default_q["items"]]
+            cr_q = client.review_queue(approval_state="changes_requested")
+            item = [i for i in cr_q["items"] if i["work_order_id"] == wo_id][0]
+            assert item["decision_reason"] == "changes_requested" and item["evidence_digest"] == e1
+
+            # Stale-tab request_changes rejected.
+            assert_api_error(
+                lambda: client.request_changes(
+                    wo_id,
+                    {
+                        "candidate_sha": candidate,
+                        "test_revision": rev,
+                        "evidence_digest": "sha256:" + "b" * 64,
+                        "comment": "stale click",
+                    },
+                ),
+                status=409,
+                reason="evidence_stale",
+            )
+
+            # Agent revision resolves the change request and is tested fresh.
+            upd = client.update_revision(
+                wo_id,
+                {
+                    "candidate_sha": new_candidate,
+                    "test_files": files,
+                    "test_revision": rev,
+                },
+            )
+            assert upd["reasons"] == ["candidate_changed"], upd["reasons"]
+            wo = upd["work_order"]
+            assert wo["candidate_sha"] == new_candidate
+            assert wo["decision_reason"] == "candidate_changed"
+            assert wo["change_request"] is None
+            old_cr = wo["change_requests"][0]
+            assert old_cr["resolved_at"] is not None
+            assert old_cr["resolved_by_candidate_sha"] == new_candidate
+            assert old_cr["comment"] == comment, "history keeps the request comment"
+
+            client.create_run(wo_id, {"run_id": "rc-e2", "role": "candidate"})
+            p2 = run_worker(url, "rc-e2", "rc-worker-2")
+            assert p2.returncode == 0, (p2.returncode, p2.stdout, p2.stderr)
+            wo = client.get_work_order(wo_id)
+            assert wo["approval_state"] == "pending_review", wo["approval_state"]
+            assert wo["decision_reason"] == "candidate_changed"
+            assert wo["evidence_digest"] and wo["evidence_digest"] != e1
+            q = client.review_queue()
+            item = [i for i in q["items"] if i["work_order_id"] == wo_id][0]
+            assert item["decision_reason"] == "candidate_changed"
+            assert item["approval_state"] == "pending_review"
+            e2 = wo["evidence_digest"]
+            approval_2 = client.approve(
+                wo_id, {"candidate_sha": new_candidate, "test_revision": rev, "evidence_digest": e2}
+            )["approval_id"]
+            wo = client.get_work_order(wo_id)
+            assert wo["approval_state"] == "approved"
+            assert wo["current_approval_id"] == approval_2
+            hist = wo["approval_history"]
+            assert [h["state"] for h in hist] == ["superseded", "active"]
+            assert hist[0]["supersession_reason"] == "changes_requested"
+            notes.append(
+                "candidate revision resolved open request, fresh checks moved to pending_review "
+                "(candidate_changed), new evidence approved as #%d; old comment kept in history" % approval_2
+            )
+
+            # Failed evidence is valid for request-changes (approve still requires passed).
+            fail_wo = "wo-request-changes-failed"
+            client.create_work_order(
+                {
+                    "id": fail_wo,
+                    "repo": str(REPO),
+                    "baseline_sha": baseline,
+                    "candidate_sha": baseline,
+                    "test_files": files,
+                    "test_revision": rev,
+                    "required_checks": [check],
+                }
+            )
+            client.create_run(fail_wo, {"run_id": "rc-fail", "role": "candidate"})
+            pf = run_worker(url, "rc-fail", "rc-worker-fail")
+            assert pf.returncode == 0, (pf.returncode, pf.stdout, pf.stderr)
+            fwo = client.get_work_order(fail_wo)
+            failed_digest = fwo["evidence_digest"]
+            assert failed_digest and fwo["candidate"]["status"] == "failed"
+            assert_api_error(
+                lambda: client.approve(
+                    fail_wo, {"candidate_sha": baseline, "test_revision": rev, "evidence_digest": failed_digest}
+                ),
+                status=409,
+                reason="fresh_evidence_required",
+            )
+            fres = client.request_changes(
+                fail_wo,
+                {
+                    "candidate_sha": baseline,
+                    "test_revision": rev,
+                    "evidence_digest": failed_digest,
+                    "comment": "Checks fail on baseline; please fix before review.",
+                },
+            )
+            assert fres["work_order"]["approval_state"] == "changes_requested"
+            assert fres["work_order"]["evidence_digest"] == failed_digest
+            notes.append("failed fresh evidence: approve 409 fresh_evidence_required, request_changes accepted")
+    return notes
+
+
+def test_review_queue_and_diff() -> list[str]:
+    notes: list[str] = []
+    candidate = short_sha("9c8d7cb")
+    baseline = short_sha("7d1cd99")
+    test_path = "prototype/shell_session/test_input_handoff.py"
+    files = [{"path": test_path, "content": git("show", f"{candidate}:{test_path}")}]
+    rev = test_revision_for(files)
+    check = {
+        "name": "scanner_preserves_other_osc",
+        "cwd": "prototype/shell_session",
+        "argv": [
+            sys.executable,
+            "-c",
+            "import os,sys; sys.path.insert(0, '.'); import test_input_handoff as t; "
+            "t.test_scanner_preserves_other_osc(); print('SCANNER_TEST_OK'); "
+            "print('RUN_TOKEN=' + os.environ.get('RUN_TOKEN','none'))",
+        ],
+        "timeout": 30,
+    }
+    with tempfile.TemporaryDirectory() as td:
+        with running_server(Path(td) / "queue.db") as url:
+            client = Client(url)
+            wo_id = "wo-queue-diff"
+            client.create_work_order(
+                {
+                    "id": wo_id,
+                    "repo": str(REPO),
+                    "baseline_sha": baseline,
+                    "candidate_sha": candidate,
+                    "test_files": files,
+                    "test_revision": rev,
+                    "required_checks": [check],
+                }
+            )
+            # Diff is bound to the work order and truncates explicitly.
+            full = client.diff(wo_id)
+            assert full["work_order_id"] == wo_id
+            assert full["baseline_sha"] == baseline and full["candidate_sha"] == candidate
+            assert "prototype/shell_session/pty_blocks.py" in full["patch"]
+            assert {"path": "prototype/shell_session/pty_blocks.py", "status": "modified"} in full["files"]
+            assert full["truncated"] is False and full["truncation_reason"] is None
+            assert full["bytes_total"] == full["bytes_returned"] > 0
+            assert full["diff_sha256"].startswith("sha256:")
+            small = client.diff(wo_id, max_bytes=200)
+            assert small["truncated"] is True and small["truncation_reason"] == "max_bytes"
+            assert small["bytes_returned"] == 200 < small["bytes_total"]
+            assert small["diff_sha256"] == full["diff_sha256"]
+            assert small["baseline_sha"] == baseline and small["candidate_sha"] == candidate
+            notes.append(
+                f"diff bound to {baseline[:7]}..{candidate[:7]}, full {full['bytes_total']}B, "
+                "200B cap sets truncated/max_bytes while diff_sha256 still covers full diff"
+            )
+
+            # Queue default pending_review; reasons update with evidence transitions.
+            assert client.review_queue()["items"] == []
+            client.create_run(wo_id, {"run_id": "qd-e1", "role": "candidate"})
+            p1 = run_worker(url, "qd-e1", "qd-worker-1", env={"RUN_TOKEN": "alpha"})
+            assert p1.returncode == 0, (p1.returncode, p1.stdout, p1.stderr)
+            wo = client.get_work_order(wo_id)
+            e1 = wo["evidence_digest"]
+            q = client.review_queue()
+            assert len(q["items"]) == 1 and q["next_cursor"] is None
+            item = q["items"][0]
+            assert item["work_order_id"] == wo_id
+            assert item["evidence_digest"] == e1
+            assert item["decision_reason"] is None, item
+            assert item["required_checks_summary"] == {"required": 1, "passed": 1, "failed": 0}
+            assert client.review_queue(approval_state="changes_requested")["items"] == []
+            notes.append("queue default lists pending_review item with evidence_digest and decision_reason null (first review)")
+
+            client.create_run(wo_id, {"run_id": "qd-e2", "role": "candidate"})
+            p2 = run_worker(url, "qd-e2", "qd-worker-2", env={"RUN_TOKEN": "bravo"})
+            assert p2.returncode == 0, (p2.returncode, p2.stdout, p2.stderr)
+            wo = client.get_work_order(wo_id)
+            e2 = wo["evidence_digest"]
+            assert e2 != e1 and wo["approval_state"] == "pending_review"
+            item = client.review_queue()["items"][0]
+            assert item["evidence_digest"] == e2
+            assert item["decision_reason"] == "evidence_changed", item
+            assert_api_error(
+                lambda: client.review_queue(approval_state="bogus"), status=400, code="bad_request"
+            )
+            notes.append("replaced evidence keeps item in default queue with decision_reason evidence_changed + new digest")
+
+            # Queue pagination/filter edge.
+            client.approve(wo_id, {"candidate_sha": candidate, "test_revision": rev, "evidence_digest": e2})
+            assert client.review_queue()["items"] == []
+            approved_q = client.review_queue(approval_state="pending_review,approved")
+            assert len(approved_q["items"]) == 1 and approved_q["items"][0]["approval_state"] == "approved"
+            page = client.review_queue(approval_state="pending_review,approved", limit=1)
+            assert len(page["items"]) == 1 and page["next_cursor"] is None
+    return notes
+
+
 def main() -> int:
     failed = 0
     tests = [
         ("test_lease_fencing", test_lease_fencing),
         ("test_approval_e2e_fixture", test_approval_e2e_fixture),
         ("test_evidence_replacement_and_retry", test_evidence_replacement_and_retry),
+        ("test_request_changes_loop", test_request_changes_loop),
+        ("test_review_queue_and_diff", test_review_queue_and_diff),
     ]
     for name, fn in tests:
         t0 = time.monotonic()

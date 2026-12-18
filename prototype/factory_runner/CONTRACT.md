@@ -27,6 +27,15 @@ Existing fields stay: `id`, `repo`, `baseline_sha`, `candidate_sha`,
 `approval_state`, `current_approval_id`, `baseline` (with
 `matches_current_revision`), `candidate`, `approval_history`.
 
+**Enum additions are intentional (pinned by contract tests):** the earlier
+four-state / four-reason list predated `request_changes`. v1 state space is now
+`approval_state ∈ {none, pending_review, approved, stale, changes_requested}`
+and supersession reasons include `changes_requested` alongside
+`candidate_changed`, `test_revision_changed`, `required_checks_changed`, and
+`evidence_changed`. A failed candidate run keeps its failed evidence digest in
+`evidence_digest` so `request_changes` can bind it (`approve` still returns
+`409 fresh_evidence_required`).
+
 Additions for change requests:
 
 - `approval_state ∈ {none, pending_review, approved, stale, changes_requested}`.

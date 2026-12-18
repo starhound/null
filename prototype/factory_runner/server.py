@@ -13,16 +13,18 @@ and end-to-end fixture can be exercised today; @default owns the real schema.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import re
 import sqlite3
+import subprocess
 import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 _APPROVE_FIELDS = ("candidate_sha", "test_revision", "evidence_digest")
 
@@ -84,7 +86,9 @@ class Store:
                     checks_digest TEXT NOT NULL,
                     evidence_digest TEXT,
                     approval_state TEXT NOT NULL DEFAULT 'none',
+                    decision_reason TEXT,
                     current_approval_id INTEGER,
+                    current_change_request_id INTEGER,
                     created_at REAL NOT NULL,
                     updated_at REAL NOT NULL
                 );
@@ -123,12 +127,28 @@ class Store:
                     superseded_for_checks_digest TEXT,
                     superseded_for_evidence_digest TEXT
                 );
+                CREATE TABLE IF NOT EXISTS change_requests (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    work_order_id TEXT NOT NULL,
+                    candidate_sha TEXT NOT NULL,
+                    test_revision TEXT NOT NULL,
+                    evidence_digest TEXT NOT NULL,
+                    comment TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    resolved_at REAL,
+                    resolved_by_candidate_sha TEXT
+                );
                 """
             )
-            # Additive migration for databases created before evidence supersession.
-            cols = {r[1] for r in con.execute("PRAGMA table_info(approval_supersessions)")}
-            if "superseded_for_evidence_digest" not in cols:
+            # Additive migrations for databases created before later contract additions.
+            sup_cols = {r[1] for r in con.execute("PRAGMA table_info(approval_supersessions)")}
+            if "superseded_for_evidence_digest" not in sup_cols:
                 con.execute("ALTER TABLE approval_supersessions ADD COLUMN superseded_for_evidence_digest TEXT")
+            wo_cols = {r[1] for r in con.execute("PRAGMA table_info(work_orders)")}
+            if "decision_reason" not in wo_cols:
+                con.execute("ALTER TABLE work_orders ADD COLUMN decision_reason TEXT")
+            if "current_change_request_id" not in wo_cols:
+                con.execute("ALTER TABLE work_orders ADD COLUMN current_change_request_id INTEGER")
         finally:
             con.close()
 
@@ -215,9 +235,36 @@ def _approval_history(con: sqlite3.Connection, work_order_id: str, current_id: i
     return history
 
 
+def _change_request_view(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    return {
+        "id": row["id"],
+        "comment": row["comment"],
+        "created_at": row["created_at"],
+        "candidate_sha": row["candidate_sha"],
+        "test_revision": row["test_revision"],
+        "evidence_digest": row["evidence_digest"],
+        "resolved_at": row["resolved_at"],
+        "resolved_by_candidate_sha": row["resolved_by_candidate_sha"],
+    }
+
+
 def _work_order_view(con: sqlite3.Connection, wo: sqlite3.Row) -> dict[str, Any]:
     wo_id = wo["id"]
     checks = json.loads(wo["required_checks_json"])
+    change_rows = con.execute(
+        "SELECT * FROM change_requests WHERE work_order_id=? ORDER BY id ASC", (wo_id,)
+    ).fetchall()
+    change_history = [_change_request_view(r) for r in change_rows]
+    open_cr = None
+    if wo["current_change_request_id"] is not None:
+        row = con.execute(
+            "SELECT * FROM change_requests WHERE id=? AND work_order_id=?",
+            (wo["current_change_request_id"], wo_id),
+        ).fetchone()
+        if row is not None and row["resolved_at"] is None:
+            open_cr = _change_request_view(row)
 
     cand_row = con.execute(
         """SELECT * FROM runs WHERE work_order_id=? AND role='candidate'
@@ -262,10 +309,13 @@ def _work_order_view(con: sqlite3.Connection, wo: sqlite3.Row) -> dict[str, Any]
         "required_checks_digest": wo["checks_digest"],
         "evidence_digest": wo["evidence_digest"],
         "approval_state": wo["approval_state"],
+        "decision_reason": wo["decision_reason"],
         "current_approval_id": wo["current_approval_id"],
         "baseline": baseline,
         "candidate": candidate,
         "approval_history": history,
+        "change_request": open_cr if wo["approval_state"] == "changes_requested" else None,
+        "change_requests": [c for c in change_history if c is not None],
         "updated_at": wo["updated_at"],
     }
 
@@ -356,18 +406,30 @@ def update_revision(store: Store, wo_id: str, payload: dict[str, Any]) -> dict[s
         evidence_digest = old["evidence_digest"]
         approval_state = old["approval_state"]
         current_approval_id = old["current_approval_id"]
+        decision_reason = old["decision_reason"]
+        current_change_request_id = old["current_change_request_id"]
         if reasons:
             current_approval_id = None
             evidence_digest = None
             approval_state = "stale" if superseded else "none"
+            decision_reason = reasons[0]
+            # A revision resolves any open change request; history keeps it.
+            con.execute(
+                """UPDATE change_requests SET resolved_at=?, resolved_by_candidate_sha=?
+                   WHERE work_order_id=? AND resolved_at IS NULL""",
+                (now, candidate_sha, wo_id),
+            )
+            current_change_request_id = None
 
         con.execute(
             """UPDATE work_orders SET baseline_sha=?, candidate_sha=?, test_revision=?,
                test_files_json=?, required_checks_json=?, checks_digest=?, evidence_digest=?,
-               approval_state=?, current_approval_id=?, updated_at=? WHERE id=?""",
+               approval_state=?, decision_reason=?, current_approval_id=?,
+               current_change_request_id=?, updated_at=? WHERE id=?""",
             (
                 baseline_sha, candidate_sha, test_rev, _canon(test_files), _canon(checks), cdig,
-                evidence_digest, approval_state, current_approval_id, now, wo_id,
+                evidence_digest, approval_state, decision_reason, current_approval_id,
+                current_change_request_id, now, wo_id,
             ),
         )
         new_wo = con.execute("SELECT * FROM work_orders WHERE id=?", (wo_id,)).fetchone()
@@ -539,10 +601,19 @@ def submit(store: Store, run_id: str, payload: dict[str, Any]) -> dict[str, Any]
             current_id = wo["current_approval_id"]
             if result["status"] == "passed":
                 if current_id is None:
-                    con.execute(
-                        "UPDATE work_orders SET evidence_digest=?, approval_state='pending_review', updated_at=? WHERE id=?",
-                        (evidence_digest, now, wo["id"]),
-                    )
+                    prior_evidence = wo["evidence_digest"]
+                    if prior_evidence and prior_evidence != evidence_digest:
+                        con.execute(
+                            """UPDATE work_orders SET evidence_digest=?, approval_state='pending_review',
+                               decision_reason='evidence_changed', updated_at=? WHERE id=?""",
+                            (evidence_digest, now, wo["id"]),
+                        )
+                    else:
+                        con.execute(
+                            """UPDATE work_orders SET evidence_digest=?, approval_state='pending_review',
+                               updated_at=? WHERE id=?""",
+                            (evidence_digest, now, wo["id"]),
+                        )
                 else:
                     active = con.execute("SELECT * FROM approvals WHERE id=?", (current_id,)).fetchone()
                     if active is not None and active["evidence_digest"] == evidence_digest:
@@ -568,7 +639,8 @@ def submit(store: Store, run_id: str, payload: dict[str, Any]) -> dict[str, Any]
                             )
                         con.execute(
                             """UPDATE work_orders SET evidence_digest=?, approval_state='pending_review',
-                               current_approval_id=NULL, updated_at=? WHERE id=?""",
+                               decision_reason='evidence_changed', current_approval_id=NULL,
+                               updated_at=? WHERE id=?""",
                             (evidence_digest, now, wo["id"]),
                         )
             else:
@@ -586,14 +658,21 @@ def submit(store: Store, run_id: str, payload: dict[str, Any]) -> dict[str, Any]
                             evidence_digest=evidence_digest,
                         )
                     con.execute(
-                        """UPDATE work_orders SET evidence_digest=NULL, approval_state='stale',
-                           current_approval_id=NULL, updated_at=? WHERE id=?""",
-                        (now, wo["id"]),
+                        """UPDATE work_orders SET evidence_digest=?, approval_state='stale',
+                           decision_reason='evidence_changed', current_approval_id=NULL,
+                           updated_at=? WHERE id=?""",
+                        (evidence_digest, now, wo["id"]),
                     )
                 else:
                     con.execute(
-                        "UPDATE work_orders SET evidence_digest=NULL, approval_state=?, updated_at=? WHERE id=?",
-                        ("stale" if wo["approval_state"] == "stale" else "none", now, wo["id"]),
+                        """UPDATE work_orders SET evidence_digest=?, approval_state=?, updated_at=?
+                           WHERE id=?""",
+                        (
+                            evidence_digest,
+                            "stale" if wo["approval_state"] == "stale" else "none",
+                            now,
+                            wo["id"],
+                        ),
                     )
         return {"run_id": run_id, "status": result["status"], "evidence_digest": evidence_digest}
 
@@ -634,11 +713,233 @@ def approve(store: Store, wo_id: str, payload: dict[str, Any]) -> dict[str, Any]
         )
         new_id = int(cur.lastrowid)
         con.execute(
-            "UPDATE work_orders SET current_approval_id=?, approval_state='approved', updated_at=? WHERE id=?",
+            """UPDATE change_requests SET resolved_at=?, resolved_by_candidate_sha=?
+               WHERE work_order_id=? AND resolved_at IS NULL""",
+            (now, wo["candidate_sha"], wo_id),
+        )
+        con.execute(
+            """UPDATE work_orders SET current_approval_id=?, approval_state='approved',
+               decision_reason=NULL, current_change_request_id=NULL, updated_at=? WHERE id=?""",
             (new_id, now, wo_id),
         )
         new_wo = con.execute("SELECT * FROM work_orders WHERE id=?", (wo_id,)).fetchone()
         return {"approval_id": new_id, "idempotent": False, "work_order": _work_order_view(con, new_wo)}
+
+
+def request_changes(store: Store, wo_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+    missing = [k for k in _APPROVE_FIELDS if k not in payload]
+    if missing:
+        raise ApiError(400, "bad_request", detail=f"missing fields: {', '.join(missing)}")
+    comment_raw = payload.get("comment")
+    if not isinstance(comment_raw, str) or not comment_raw.strip():
+        raise ApiError(400, "comment_required", detail="comment must be non-empty after trim")
+    comment = comment_raw.strip()
+    if len(comment) > 4000:
+        raise ApiError(400, "comment_invalid", detail="comment must be <= 4000 characters")
+    with store.tx() as con:
+        wo = con.execute("SELECT * FROM work_orders WHERE id=?", (wo_id,)).fetchone()
+        if wo is None:
+            raise ApiError(404, "work_order_not_found", detail=wo_id)
+        if payload["candidate_sha"] != wo["candidate_sha"]:
+            raise ApiError(409, "stale", "candidate_changed", detail={"current": wo["candidate_sha"]})
+        if payload["test_revision"] != wo["test_revision"]:
+            raise ApiError(409, "stale", "test_revision_changed", detail={"current": wo["test_revision"]})
+        if not wo["evidence_digest"] or payload["evidence_digest"] != wo["evidence_digest"]:
+            raise ApiError(409, "stale", "evidence_stale", detail={"current": wo["evidence_digest"]})
+        cand = con.execute(
+            """SELECT * FROM runs WHERE work_order_id=? AND role='candidate'
+               AND commit_sha=? AND test_revision=? ORDER BY rowid DESC LIMIT 1""",
+            (wo_id, wo["candidate_sha"], wo["test_revision"]),
+        ).fetchone()
+        if cand is None or cand["evidence_digest"] != payload["evidence_digest"]:
+            raise ApiError(
+                409,
+                "stale",
+                "fresh_evidence_required",
+                detail={"candidate_status": cand["status"] if cand else None},
+            )
+        now = _now()
+        if wo["current_approval_id"] is not None:
+            active = con.execute(
+                "SELECT * FROM approvals WHERE id=?", (wo["current_approval_id"],)
+            ).fetchone()
+            if active is not None:
+                _supersede_approval(
+                    con,
+                    active["id"],
+                    "changes_requested",
+                    now,
+                    candidate_sha=wo["candidate_sha"],
+                    test_revision=wo["test_revision"],
+                    checks_digest=wo["checks_digest"],
+                    evidence_digest=wo["evidence_digest"],
+                )
+        # A newer request supersedes an older open request on the same tuple; keep history.
+        con.execute(
+            """UPDATE change_requests SET resolved_at=?, resolved_by_candidate_sha=?
+               WHERE work_order_id=? AND resolved_at IS NULL""",
+            (now, wo["candidate_sha"], wo_id),
+        )
+        cur = con.execute(
+            """INSERT INTO change_requests
+               (work_order_id, candidate_sha, test_revision, evidence_digest, comment, created_at)
+               VALUES (?,?,?,?,?,?)""",
+            (
+                wo_id,
+                wo["candidate_sha"],
+                wo["test_revision"],
+                wo["evidence_digest"],
+                comment,
+                now,
+            ),
+        )
+        cr_id = int(cur.lastrowid)
+        con.execute(
+            """UPDATE work_orders SET approval_state='changes_requested',
+               decision_reason='changes_requested', current_approval_id=NULL,
+               current_change_request_id=?, updated_at=? WHERE id=?""",
+            (cr_id, now, wo_id),
+        )
+        new_wo = con.execute("SELECT * FROM work_orders WHERE id=?", (wo_id,)).fetchone()
+        return {
+            "decision": {
+                "id": cr_id,
+                "kind": "request_changes",
+                "comment": comment,
+                "candidate_sha": wo["candidate_sha"],
+                "test_revision": wo["test_revision"],
+                "evidence_digest": wo["evidence_digest"],
+                "created_at": now,
+            },
+            "work_order": _work_order_view(con, new_wo),
+        }
+
+
+_VALID_STATES = {"none", "pending_review", "approved", "stale", "changes_requested"}
+
+
+def review_queue(store: Store, raw_query: dict[str, list[str]]) -> dict[str, Any]:
+    states_param = (raw_query.get("approval_state") or ["pending_review"])[0]
+    states = [s.strip() for s in states_param.split(",") if s.strip()]
+    if not states or any(s not in _VALID_STATES for s in states):
+        raise ApiError(400, "bad_request", detail=f"unknown approval_state in {states_param!r}")
+    try:
+        limit = int((raw_query.get("limit") or ["50"])[0])
+    except ValueError as exc:
+        raise ApiError(400, "bad_request", detail="limit must be an integer") from exc
+    if limit < 1 or limit > 200:
+        raise ApiError(400, "bad_request", detail="limit must be 1..200")
+    cursor_raw = (raw_query.get("cursor") or [""])[0]
+    offset = 0
+    if cursor_raw:
+        try:
+            token = base64.urlsafe_b64decode(cursor_raw + "=" * (-len(cursor_raw) % 4)).decode()
+            prefix, _, value = token.partition(":")
+            if prefix != "o":
+                raise ValueError("bad prefix")
+            offset = int(value)
+            if offset < 0:
+                raise ValueError("negative")
+        except Exception as exc:  # noqa: BLE001
+            raise ApiError(400, "bad_cursor") from exc
+    placeholders = ",".join("?" for _ in states)
+    with store.tx() as con:
+        rows = con.execute(
+            f"""SELECT * FROM work_orders WHERE approval_state IN ({placeholders})
+                ORDER BY updated_at DESC, id ASC LIMIT ? OFFSET ?""",
+            (*states, limit + 1, offset),
+        ).fetchall()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
+    items = []
+    with store.tx() as con:
+        for wo in rows:
+            checks = json.loads(wo["required_checks_json"])
+            cand = con.execute(
+                """SELECT * FROM runs WHERE work_order_id=? AND role='candidate'
+                   AND commit_sha=? AND test_revision=? ORDER BY rowid DESC LIMIT 1""",
+                (wo["id"], wo["candidate_sha"], wo["test_revision"]),
+            ).fetchone()
+            known: dict[str, str] = {}
+            if cand is not None and cand["result_json"]:
+                for c in json.loads(cand["result_json"]).get("checks", []):
+                    known[c["name"]] = c.get("status", "")
+            items.append(
+                {
+                    "work_order_id": wo["id"],
+                    "repo": wo["repo"],
+                    "candidate_sha": wo["candidate_sha"],
+                    "test_revision": wo["test_revision"],
+                    "evidence_digest": wo["evidence_digest"],
+                    "approval_state": wo["approval_state"],
+                    "decision_reason": wo["decision_reason"],
+                    "required_checks_summary": {
+                        "required": len(checks),
+                        "passed": sum(1 for c in checks if known.get(c["name"]) == "passed"),
+                        "failed": sum(1 for c in checks if known.get(c["name"]) == "failed"),
+                    },
+                    "updated_at": wo["updated_at"],
+                }
+            )
+    next_cursor = None
+    if has_more:
+        raw_cursor = f"o:{offset + limit}".encode()
+        next_cursor = base64.urlsafe_b64encode(raw_cursor).decode().rstrip("=")
+    return {"items": items, "next_cursor": next_cursor}
+
+
+def review_diff(store: Store, wo_id: str, raw_query: dict[str, list[str]]) -> dict[str, Any]:
+    try:
+        max_bytes = int((raw_query.get("max_bytes") or ["262144"])[0])
+    except ValueError as exc:
+        raise ApiError(400, "bad_request", detail="max_bytes must be an integer") from exc
+    if max_bytes < 1:
+        raise ApiError(400, "bad_request", detail="max_bytes must be positive")
+    with store.tx() as con:
+        wo = con.execute("SELECT * FROM work_orders WHERE id=?", (wo_id,)).fetchone()
+        if wo is None:
+            raise ApiError(404, "work_order_not_found", detail=wo_id)
+        repo, base, cand = wo["repo"], wo["baseline_sha"], wo["candidate_sha"]
+    proc = subprocess.run(
+        ["git", "-C", repo, "diff", "--no-color", "--no-ext-diff", base, cand],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise ApiError(409, "diff_unavailable", detail=proc.stderr.decode("utf-8", "replace")[:500])
+    full = proc.stdout
+    total = len(full)
+    truncated = total > max_bytes
+    sliced = full[:max_bytes] if truncated else full
+    names = subprocess.run(
+        ["git", "-C", repo, "diff", "--no-color", "--name-status", base, cand],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    status_map = {"A": "added", "M": "modified", "D": "deleted", "R": "renamed"}
+    files = []
+    if names.returncode == 0:
+        for line in names.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) < 2:
+                continue
+            code = parts[0][0]
+            files.append({"path": parts[-1], "status": status_map.get(code, "modified")})
+    return {
+        "work_order_id": wo_id,
+        "baseline_sha": base,
+        "candidate_sha": cand,
+        "patch": sliced.decode("utf-8", "replace"),
+        "files": files,
+        "bytes_total": total,
+        "bytes_returned": len(sliced),
+        "truncated": truncated,
+        "truncation_reason": "max_bytes" if truncated else None,
+        "diff_sha256": "sha256:" + hashlib.sha256(full).hexdigest(),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -672,9 +973,17 @@ class Handler(BaseHTTPRequestHandler):
         return body
 
     def _dispatch(self, method: str) -> None:
-        path = urlparse(self.path).path.rstrip("/") or "/"
+        parsed = urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        query = parse_qs(parsed.query)
         try:
             if method == "GET":
+                if path == "/review/queue":
+                    self._send(200, review_queue(self.store, query))
+                    return
+                if m := re.fullmatch(r"/work_orders/([^/]+)/diff", path):
+                    self._send(200, review_diff(self.store, m.group(1), query))
+                    return
                 if m := re.fullmatch(r"/work_orders/([^/]+)", path):
                     self._send(200, get_work_order(self.store, m.group(1)))
                     return
@@ -691,6 +1000,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if m := re.fullmatch(r"/work_orders/([^/]+)/approve", path):
                     self._send(200, approve(self.store, m.group(1), body))
+                    return
+                if m := re.fullmatch(r"/work_orders/([^/]+)/request-changes", path):
+                    self._send(200, request_changes(self.store, m.group(1), body))
                     return
                 if m := re.fullmatch(r"/work_orders/([^/]+)/runs", path):
                     self._send(201, create_run(self.store, m.group(1), body))

@@ -52,6 +52,19 @@ class Client:
     def approve(self, wo_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", f"/work_orders/{wo_id}/approve", payload)
 
+    def request_changes(self, wo_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._request("POST", f"/work_orders/{wo_id}/request-changes", payload)
+
+    def review_queue(self, **params: Any) -> dict[str, Any]:
+        from urllib.parse import urlencode
+
+        query = urlencode({k: v for k, v in params.items() if v is not None})
+        return self._request("GET", "/review/queue" + (f"?{query}" if query else ""))
+
+    def diff(self, wo_id: str, max_bytes: int | None = None) -> dict[str, Any]:
+        suffix = f"?max_bytes={max_bytes}" if max_bytes is not None else ""
+        return self._request("GET", f"/work_orders/{wo_id}/diff{suffix}")
+
     def create_run(self, wo_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self._request("POST", f"/work_orders/{wo_id}/runs", payload)
 
