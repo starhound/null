@@ -55,7 +55,19 @@ def running_server(db_path: Path):
         thread.join(timeout=2)
 
 
-def run_worker(url: str, run_id: str, worker_id: str, lease_seconds: float = 5.0, *extra: str) -> subprocess.CompletedProcess[str]:
+def run_worker(
+    url: str,
+    run_id: str,
+    worker_id: str,
+    lease_seconds: float = 5.0,
+    env: dict[str, str] | None = None,
+    *extra: str,
+) -> subprocess.CompletedProcess[str]:
+    merged_env = None
+    if env:
+        import os
+
+        merged_env = {**os.environ, **env}
     return subprocess.run(
         [
             sys.executable,
@@ -74,6 +86,7 @@ def run_worker(url: str, run_id: str, worker_id: str, lease_seconds: float = 5.0
         text=True,
         timeout=60,
         check=False,
+        env=merged_env,
     )
 
 
@@ -446,9 +459,134 @@ def test_approval_e2e_fixture() -> list[str]:
     return notes
 
 
+def test_evidence_replacement_and_retry() -> list[str]:
+    """Same code + same tests: identical E1 retry keeps approval; new E2 stales it."""
+    notes: list[str] = []
+    candidate = short_sha("9c8d7cb")
+    test_path = "prototype/shell_session/test_input_handoff.py"
+    test_content = git("show", f"{candidate}:{test_path}")
+    files = [{"path": test_path, "content": test_content}]
+    rev = test_revision_for(files)
+    check = {
+        "name": "scanner_preserves_other_osc",
+        "cwd": "prototype/shell_session",
+        "argv": [
+            sys.executable,
+            "-c",
+            "import os,sys; sys.path.insert(0, '.'); import test_input_handoff as t; "
+            "t.test_scanner_preserves_other_osc(); print('SCANNER_TEST_OK'); "
+            "print('RUN_TOKEN=' + os.environ.get('RUN_TOKEN','none'))",
+        ],
+        "timeout": 30,
+    }
+    with tempfile.TemporaryDirectory() as td:
+        with running_server(Path(td) / "queue.db") as url:
+            client = Client(url)
+            wo_id = "wo-null-evidence-change"
+            client.create_work_order(
+                {
+                    "id": wo_id,
+                    "repo": str(REPO),
+                    "baseline_sha": candidate,
+                    "candidate_sha": candidate,
+                    "test_files": files,
+                    "test_revision": rev,
+                    "required_checks": [check],
+                }
+            )
+
+            # Run 1: E1 passes and is approved.
+            client.create_run(wo_id, {"run_id": "ev-e1", "role": "candidate"})
+            p1 = run_worker(url, "ev-e1", "ev-worker-1", env={"RUN_TOKEN": "alpha"})
+            assert p1.returncode == 0, (p1.returncode, p1.stdout, p1.stderr)
+            wo = client.get_work_order(wo_id)
+            e1 = wo["evidence_digest"]
+            assert e1 and wo["approval_state"] == "pending_review", wo["approval_state"]
+            approved1 = client.approve(
+                wo_id, {"candidate_sha": candidate, "test_revision": rev, "evidence_digest": e1}
+            )
+            approval_1 = approved1["approval_id"]
+            wo = client.get_work_order(wo_id)
+            assert wo["approval_state"] == "approved" and wo["current_approval_id"] == approval_1
+            old_snapshot = {
+                "candidate_sha": candidate,
+                "test_revision": rev,
+                "evidence_digest": e1,
+            }
+            notes.append(f"E1 {e1[:19]}… passed and approved as #{approval_1}")
+
+            # Run 2: same code + tests + output hashes -> identical evidence E1.
+            client.create_run(wo_id, {"run_id": "ev-identical", "role": "candidate"})
+            pi = run_worker(url, "ev-identical", "ev-worker-2", env={"RUN_TOKEN": "alpha"})
+            assert pi.returncode == 0, (pi.returncode, pi.stdout, pi.stderr)
+            run_i = client.get_run("ev-identical")
+            assert run_i["status"] == "passed" and run_i["evidence_digest"] == e1, (
+                run_i["evidence_digest"],
+                e1,
+            )
+            wo = client.get_work_order(wo_id)
+            assert wo["evidence_digest"] == e1
+            assert wo["approval_state"] == "approved", wo["approval_state"]
+            assert wo["current_approval_id"] == approval_1
+            hist = wo["approval_history"]
+            assert len(hist) == 1 and hist[0]["state"] == "active" and hist[0]["id"] == approval_1
+            assert hist[0].get("supersession_reason") is None
+            notes.append("identical retry (same E1 digest) kept approval #%d active, no history row added" % approval_1)
+
+            # Run 3: same code + tests, different output -> evidence changed to E2.
+            client.create_run(wo_id, {"run_id": "ev-e2", "role": "candidate"})
+            p2 = run_worker(url, "ev-e2", "ev-worker-3", env={"RUN_TOKEN": "bravo"})
+            assert p2.returncode == 0, (p2.returncode, p2.stdout, p2.stderr)
+            wo = client.get_work_order(wo_id)
+            e2 = wo["evidence_digest"]
+            assert e2 and e2 != e1, (e2, e1)
+            assert wo["candidate"]["run_id"] == "ev-e2" and wo["candidate"]["status"] == "passed"
+            assert wo["approval_state"] == "pending_review", wo["approval_state"]
+            assert wo["current_approval_id"] is None
+            hist = wo["approval_history"]
+            assert len(hist) == 1, hist
+            old = hist[0]
+            assert old["id"] == approval_1 and old["state"] == "superseded"
+            assert old["supersession_reason"] == "evidence_changed", old
+            assert old["superseded_for"]["evidence_digest"] == e2, old["superseded_for"]
+            for k, v in old_snapshot.items():
+                assert old[k] == v, (k, old[k], v)
+            notes.append(
+                f"E2 {e2[:19]}… (same code+tests) superseded approval #{approval_1}: "
+                "reason evidence_changed, old row intact, state pending_review"
+            )
+
+            # Old approval click fails; fresh click on E2 succeeds without re-running checks.
+            assert_api_error(
+                lambda: client.approve(
+                    wo_id, {"candidate_sha": candidate, "test_revision": rev, "evidence_digest": e1}
+                ),
+                status=409,
+                reason="evidence_stale",
+            )
+            approved2 = client.approve(
+                wo_id, {"candidate_sha": candidate, "test_revision": rev, "evidence_digest": e2}
+            )
+            approval_2 = approved2["approval_id"]
+            wo = client.get_work_order(wo_id)
+            assert approval_2 != approval_1 and wo["approval_state"] == "approved"
+            hist = wo["approval_history"]
+            assert len(hist) == 2
+            assert hist[0]["id"] == approval_1 and hist[0]["state"] == "superseded"
+            assert hist[0]["supersession_reason"] == "evidence_changed"
+            assert hist[1]["id"] == approval_2 and hist[1]["state"] == "active"
+            assert hist[1]["evidence_digest"] == e2
+            notes.append(f"approval of E1 rejected (409 evidence_stale); E2 approved as #{approval_2}")
+    return notes
+
+
 def main() -> int:
     failed = 0
-    tests = [("test_lease_fencing", test_lease_fencing), ("test_approval_e2e_fixture", test_approval_e2e_fixture)]
+    tests = [
+        ("test_lease_fencing", test_lease_fencing),
+        ("test_approval_e2e_fixture", test_approval_e2e_fixture),
+        ("test_evidence_replacement_and_retry", test_evidence_replacement_and_retry),
+    ]
     for name, fn in tests:
         t0 = time.monotonic()
         try:

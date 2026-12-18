@@ -82,3 +82,11 @@ The queue schema here is a small reference implementation of the contract —
      and is approved as #2; #1 remains in history as superseded.
    - Change candidate code (`9c8d7cb` → `7418f9b`) with tests unchanged:
      approval #2 superseded with reason `candidate_changed`; history intact.
+3. **Evidence replacement vs retry:** same code and test revision reran. An
+   identical passing result (same evidence digest E1) preserves the active
+   approval. A passing rerun with a different digest E2 replaces the work
+   order's evidence, supersedes the already-approved E1 with reason
+   `evidence_changed`, keeps approval #1 intact in history, and sets
+   `approval_state: pending_review` (no re-execution needed). Approving E1
+   returns `409 evidence_stale`; approving E2 succeeds as approval #2; both
+   approvals remain in history with their respective reasons.

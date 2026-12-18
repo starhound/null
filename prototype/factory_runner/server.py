@@ -120,10 +120,15 @@ class Store:
                     superseded_at REAL NOT NULL,
                     superseded_for_candidate_sha TEXT,
                     superseded_for_test_revision TEXT,
-                    superseded_for_checks_digest TEXT
+                    superseded_for_checks_digest TEXT,
+                    superseded_for_evidence_digest TEXT
                 );
                 """
             )
+            # Additive migration for databases created before evidence supersession.
+            cols = {r[1] for r in con.execute("PRAGMA table_info(approval_supersessions)")}
+            if "superseded_for_evidence_digest" not in cols:
+                con.execute("ALTER TABLE approval_supersessions ADD COLUMN superseded_for_evidence_digest TEXT")
         finally:
             con.close()
 
@@ -174,7 +179,8 @@ def _approval_history(con: sqlite3.Connection, work_order_id: str, current_id: i
         SELECT a.*, s.reason AS supersession_reason, s.superseded_at AS superseded_at,
                s.superseded_for_candidate_sha AS sup_candidate_sha,
                s.superseded_for_test_revision AS sup_test_revision,
-               s.superseded_for_checks_digest AS sup_checks_digest
+               s.superseded_for_checks_digest AS sup_checks_digest,
+               s.superseded_for_evidence_digest AS sup_evidence_digest
         FROM approvals a
         LEFT JOIN approval_supersessions s ON s.approval_id = a.id
         WHERE a.work_order_id = ?
@@ -200,6 +206,7 @@ def _approval_history(con: sqlite3.Connection, work_order_id: str, current_id: i
                     "candidate_sha": r["sup_candidate_sha"],
                     "test_revision": r["sup_test_revision"],
                     "checks_digest": r["sup_checks_digest"],
+                    "evidence_digest": r["sup_evidence_digest"],
                 }
                 if r["supersession_reason"]
                 else None,
@@ -466,6 +473,31 @@ def renew(store: Store, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         return {"run_id": run_id, "lease_token": int(token), "lease_expires_at": expires}
 
 
+def _supersede_approval(
+    con: sqlite3.Connection,
+    approval_id: int,
+    reason: str,
+    now: float,
+    *,
+    candidate_sha: str | None = None,
+    test_revision: str | None = None,
+    checks_digest: str | None = None,
+    evidence_digest: str | None = None,
+) -> bool:
+    """Append a supersession record for an approval; never edits the approval row."""
+    if con.execute("SELECT 1 FROM approval_supersessions WHERE approval_id=?", (approval_id,)).fetchone() is not None:
+        return False
+    con.execute(
+        """INSERT INTO approval_supersessions
+           (approval_id, reason, superseded_at, superseded_for_candidate_sha,
+            superseded_for_test_revision, superseded_for_checks_digest,
+            superseded_for_evidence_digest)
+           VALUES (?,?,?,?,?,?,?)""",
+        (approval_id, reason, now, candidate_sha, test_revision, checks_digest, evidence_digest),
+    )
+    return True
+
+
 def submit(store: Store, run_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     worker_id = payload.get("worker_id")
     token = payload.get("lease_token")
@@ -504,17 +536,65 @@ def submit(store: Store, run_id: str, payload: dict[str, Any]) -> dict[str, Any]
             and run["test_revision"] == wo["test_revision"]
         )
         if fresh:
+            current_id = wo["current_approval_id"]
             if result["status"] == "passed":
-                state = "pending_review" if wo["current_approval_id"] is None else "approved"
-                con.execute(
-                    "UPDATE work_orders SET evidence_digest=?, approval_state=?, updated_at=? WHERE id=?",
-                    (evidence_digest, state, now, wo["id"]),
-                )
+                if current_id is None:
+                    con.execute(
+                        "UPDATE work_orders SET evidence_digest=?, approval_state='pending_review', updated_at=? WHERE id=?",
+                        (evidence_digest, now, wo["id"]),
+                    )
+                else:
+                    active = con.execute("SELECT * FROM approvals WHERE id=?", (current_id,)).fetchone()
+                    if active is not None and active["evidence_digest"] == evidence_digest:
+                        # Identical evidence retry (same code, tests, output hashes):
+                        # the existing approval still binds this evidence.
+                        con.execute(
+                            "UPDATE work_orders SET evidence_digest=?, approval_state='approved', updated_at=? WHERE id=?",
+                            (evidence_digest, now, wo["id"]),
+                        )
+                    else:
+                        # Different evidence for the same code+tests replaces E1:
+                        # keep approval #1 in history, require a fresh decision on E2.
+                        if active is not None:
+                            _supersede_approval(
+                                con,
+                                active["id"],
+                                "evidence_changed",
+                                now,
+                                candidate_sha=wo["candidate_sha"],
+                                test_revision=wo["test_revision"],
+                                checks_digest=wo["checks_digest"],
+                                evidence_digest=evidence_digest,
+                            )
+                        con.execute(
+                            """UPDATE work_orders SET evidence_digest=?, approval_state='pending_review',
+                               current_approval_id=NULL, updated_at=? WHERE id=?""",
+                            (evidence_digest, now, wo["id"]),
+                        )
             else:
-                con.execute(
-                    "UPDATE work_orders SET evidence_digest=NULL, approval_state=?, updated_at=? WHERE id=?",
-                    ("stale" if wo["approval_state"] == "stale" else "none", now, wo["id"]),
-                )
+                if current_id is not None:
+                    active = con.execute("SELECT * FROM approvals WHERE id=?", (current_id,)).fetchone()
+                    if active is not None:
+                        _supersede_approval(
+                            con,
+                            active["id"],
+                            "evidence_changed",
+                            now,
+                            candidate_sha=wo["candidate_sha"],
+                            test_revision=wo["test_revision"],
+                            checks_digest=wo["checks_digest"],
+                            evidence_digest=evidence_digest,
+                        )
+                    con.execute(
+                        """UPDATE work_orders SET evidence_digest=NULL, approval_state='stale',
+                           current_approval_id=NULL, updated_at=? WHERE id=?""",
+                        (now, wo["id"]),
+                    )
+                else:
+                    con.execute(
+                        "UPDATE work_orders SET evidence_digest=NULL, approval_state=?, updated_at=? WHERE id=?",
+                        ("stale" if wo["approval_state"] == "stale" else "none", now, wo["id"]),
+                    )
         return {"run_id": run_id, "status": result["status"], "evidence_digest": evidence_digest}
 
 
