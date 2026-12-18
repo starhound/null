@@ -78,7 +78,7 @@ class OscScanner:
                     self.state = "text"
             elif self.state == "osc":
                 if b == 0x07:          # BEL terminator
-                    self._finish_osc(bytes(self.buf))
+                    self._finish_osc(bytes(self.buf), b"\x07")
                     self.state = "text"
                 elif b == 0x1B:        # maybe ST (ESC \)
                     self.state = "osc_esc"
@@ -86,7 +86,7 @@ class OscScanner:
                     self.buf.append(b)
             elif self.state == "osc_esc":
                 if b == ord("\\"):
-                    self._finish_osc(bytes(self.buf))
+                    self._finish_osc(bytes(self.buf), b"\x1b\\")
                     self.state = "text"
                 elif b == ord("]"):
                     # Previous ESC was not a terminator: it was inside a new OSC?
@@ -98,15 +98,20 @@ class OscScanner:
                     self.buf.append(b)
                     self.state = "osc"
 
-    def _finish_osc(self, payload: bytes) -> None:
-        if not payload.startswith(b"133;"):
-            self.osc_other.append(payload)
+    def _finish_osc(self, payload: bytes, terminator: bytes) -> None:
+        if payload.startswith(b"133;"):
+            body = payload[4:].decode("ascii", "replace")
+            parts = body.split(";")
+            code = parts[0] or "?"
+            args = parts[1:]
+            self.markers.append(Marker(code=code, args=args, text_pos=len(self.text), raw=payload))
             return
-        body = payload[4:].decode("ascii", "replace")
-        parts = body.split(";")
-        code = parts[0] or "?"
-        args = parts[1:]
-        self.markers.append(Marker(code=code, args=args, text_pos=len(self.text), raw=payload))
+        # Non-133 OSC (titles, hyperlinks, clipboard, etc.) is viewport data,
+        # not ours to swallow: keep the sequence byte-exact in the text stream.
+        # The viewport should consume Session.raw anyway; this keeps the
+        # observer stream lossless for debugging and fallback rendering.
+        self.osc_other.append(payload)
+        self.text.extend(b"\x1b]" + payload + terminator)
 
     # -- convenience queries -------------------------------------------------
     def text_between(self, start_marker: Marker, end_marker: Marker) -> str:

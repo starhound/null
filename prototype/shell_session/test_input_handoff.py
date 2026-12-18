@@ -178,9 +178,36 @@ def test_resize_events() -> list[str]:
     return notes
 
 
+def test_scanner_preserves_other_osc() -> list[str]:
+    """Non-133 OSC (titles, hyperlinks) must stay in the observed byte stream."""
+    from pty_blocks import OscScanner
+
+    stream = (
+        b"pre\x1b]0;my title\x07mid"
+        b"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\post"
+        b"\x1b]133;C\x07out"
+    )
+    # Feed one byte at a time to also exercise split-marker parsing.
+    s = OscScanner()
+    for i in range(len(stream)):
+        s.feed(stream[i:i + 1])
+    assert [m.code for m in s.markers] == ["C"], s.markers
+    expected = b"pre\x1b]0;my title\x07mid\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\postout"
+    assert bytes(s.text) == expected, (bytes(s.text), expected)
+    # 133 marker itself is excluded from text, so the stream is the raw bytes
+    # minus only our own markers.
+    assert b"133;C" not in s.text
+    return ["scanner: OSC 0 title and OSC 8 hyperlink preserved byte-exact in text (1-byte feeds)"]
+
+
 def main() -> int:
     failed = 0
-    for name, fn in [("test_input_handoff", test_input_handoff), ("test_resize_events", test_resize_events)]:
+    tests = [
+        ("test_input_handoff", test_input_handoff),
+        ("test_resize_events", test_resize_events),
+        ("test_scanner_preserves_other_osc", test_scanner_preserves_other_osc),
+    ]
+    for name, fn in tests:
         t0 = time.monotonic()
         try:
             notes = fn()

@@ -23,6 +23,10 @@ Run: `python3 test_input_handoff.py` (uses only Python stdlib + bash).
 
 Behavior notes for the block state machine:
 
+- The viewport/emulator consumes the raw byte stream (`Session.raw`), not the
+  scanner's text projection. The scanner is a parallel observer that extracts
+  OSC 133 markers; it now keeps non-133 OSC sequences (titles, hyperlinks)
+  byte-exact in its text stream too, minus only the 133 markers themselves.
 - A command block is `C` … first `D` after it. Output is everything between.
 - Resize while idle at a prompt makes bash re-expand PS1, emitting a second
   `D;0 A B` with no `C`. Treat that as a prompt redraw of the current prompt,
