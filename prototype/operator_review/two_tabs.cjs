@@ -16,7 +16,8 @@ const [url, first] = process.argv.slice(2);
    assert.match(await page.innerText('#output'),/Passed at ns/);
   }
   await Promise.all([a,b].map(async page=>{
-   await page.goto(url+'/review?id=scanner');
+   await page.goto(url+'/review');
+   await page.click('#items a[href="?id=scanner"]');
    await ready(page,first);
   }));
   console.log('ready');
@@ -54,5 +55,21 @@ const [url, first] = process.argv.slice(2);
   await b.waitForFunction(()=>document.querySelector('#state').textContent==='Approved');
   assert.equal(await b.innerText('#notice'),'');
   assert.deepEqual(posts,[first,second,third]);
+  async function request(comment){
+   await b.fill('#comment','  ');
+   assert.ok(await b.isDisabled('#request'));
+   await b.fill('#comment','  '+comment+'  ');
+   const response=b.waitForResponse(r=>r.url().endsWith('/request-changes'));
+   await b.click('#request');
+   assert.equal((await response).status(),200);
+   await b.waitForFunction(()=>document.querySelector('#state').textContent==='Changes requested');
+   assert.equal(await b.innerText('#feedback'),comment);
+  }
+  await request('Review scanner coverage');
+  await b.goto(url+'/review?filter=none');
+  await b.click('#items a[href="?id=failed"]');
+  await b.waitForFunction(()=>document.querySelector('#state').textContent==='Approval blocked');
+  assert.ok(await b.isDisabled('#approve'));
+  await request('Fix the scanner');
  } finally {await browser.close()}
 })();

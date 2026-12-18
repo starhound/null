@@ -1,13 +1,16 @@
 <!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>Null / Operator review</title>
 <style>
 body{background:#08090d;color:#e0e6f0;font:16px/1.55 'Segoe UI',Arial;margin:0}header,section,main{max-width:1360px;margin:auto;padding:20px 4%}header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #283040}b,summary{color:#00d4ff}small,code,header,pre{font:14px/1.6 Consolas,monospace}small,code,.loc{color:#acb8cc}h1,h2{margin:6px 0;font-weight:600}h2{font-size:21px}main{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:26px;padding-top:0}aside,article{background:#0e1018;border:1px solid #283040;min-width:0}aside{align-self:start;padding:22px;position:sticky;top:10px}pre{overflow:auto;margin:0;padding:14px 0;font-size:13px}pre div{padding:0 12px;min-width:max-content}.add{background:#0c3027;color:#9ff4cc}.del{background:#391926;color:#ffb8c8}.loc{background:#151822}summary,button,select{cursor:pointer;padding:12px;font:inherit;background:#151822}button,select{color:inherit;border:1px solid #42516a;border-radius:4px}button{width:100%;background:#00d4ff;color:#08090d;font-weight:bold}button:disabled{background:#232936;color:#b5becd;cursor:default}button:enabled:hover,select:hover{border-color:white}details{border-top:1px solid #283040}aside p{overflow-wrap:anywhere}aside details{margin-top:20px}aside summary{background:none;padding-left:0}hr{border:0;border-top:1px solid #283040;margin:20px 0}@media(max-width:850px){main{display:flex;flex-direction:column-reverse}aside{position:static;align-self:stretch}header{flex-wrap:wrap}h1{font-size:24px}}
-aside{overflow-wrap:anywhere}#output{white-space:pre-wrap}button+button{margin-top:10px}</style>
-<header><b>∅ NULL / Operator review</b><span id="order"></span></header>
+aside{overflow-wrap:anywhere}#output{white-space:pre-wrap}button+button{margin-top:10px}a{color:#00d4ff}#items a{display:block;padding:18px;background:#151822;margin:8px 0;overflow-wrap:anywhere}textarea{box-sizing:border-box;background:#08090d;color:inherit;width:100%;font:inherit}main[hidden]{display:none}#notice{overflow-wrap:anywhere}</style>
+<header><b>∅ NULL / Operator review</b><a href="?">Review queue</a><span id="order"></span></header>
 <section><h1 id="state">Loading review…</h1><div role="alert" id="notice"></div></section>
-<main><article><details open><summary>Candidate diff</summary><pre id="patch"></pre></details></article>
+<section id="queue" hidden><label>State <select id="filter"></select></label><div id="items"></div><a id="next" hidden>Next page →</a></section>
+<main hidden><article><details open><summary>Candidate diff</summary><pre id="patch"></pre></details></article>
 <aside><small>CANDIDATE</small><p id="code"></p><small>TEST REVISION</small><p id="pin"></p>
 <small>REQUIRED CHECKS</small><p id="checks"></p><small>EVIDENCE</small><p id="digest"></p><pre id="output"></pre>
 <button id="approve" disabled>Approve</button><button id="reload">Refresh review</button>
+<hr><p id="feedback"></p><label>Revision instructions<textarea id="comment" rows="3" maxlength="4000"></textarea></label>
+<button id="request" disabled>Request changes</button>
 <hr><small>BASELINE · INFORMATION ONLY</small><p id="baseline"></p>
 <details><summary>Decision history</summary><div id="history"></div></details></aside></main>
 <script>
@@ -17,6 +20,8 @@ const api='/work_orders/'+encodeURIComponent(id);
 async function load(message='') {
  $('approve').disabled=true;
  $('reload').disabled=true;
+ $('request').disabled=true;
+ $('comment').oninput=null;
  $('notice').textContent=message;
  try {
   if(!id) throw Error('Supply a work order ID using ?id=…');
@@ -26,8 +31,11 @@ async function load(message='') {
   const {candidate_sha,test_revision,evidence_digest}=w;
   const body=JSON.stringify({candidate_sha,test_revision,evidence_digest});
   const c=w.candidate;
-  const passed=evidence_digest && c?.status==='passed' && c.commit_sha===candidate_sha &&
-    c.test_revision===test_revision && c.evidence_digest===evidence_digest &&
+  const fresh=evidence_digest && ['passed','failed'].includes(c?.status) && c.commit_sha===candidate_sha &&
+    c.test_revision===test_revision && c.evidence_digest===evidence_digest;
+  const requested=w.approval_state==='changes_requested';
+  $('feedback').textContent=w.change_request?.comment||'';
+  const passed=fresh && c.status==='passed' &&
     w.required_checks.length>0 && w.required_checks.every(x=>x.status==='passed');
   const approved=passed && w.approval_state==='approved' && w.approval_history.some(a=>
     a.id===w.current_approval_id && a.evidence_digest===evidence_digest &&
@@ -47,29 +55,71 @@ async function load(message='') {
    return `${a.supersession_reason||a.state} · ${a.evidence_digest}${next?' → '+next:''}`;
   }).join(' / ')||'No decisions';
   $('patch').replaceChildren();
-  const diff=await fetch('/diff/'+w.baseline_sha+'/'+candidate_sha,{cache:'no-store'});
+  const diff=await fetch(api+'/diff',{cache:'no-store'});
   if(!diff.ok) throw Error('Diff unavailable');
-  for(const line of (await diff.text()).split('\n')){
+  const d=await diff.json();
+  if(w.id!==id || d.work_order_id!==id || d.candidate_sha!==candidate_sha || d.baseline_sha!==w.baseline_sha)
+   throw Error('Diff revision changed. Refresh review.');
+  if(d.truncated) $('notice').textContent+=` Partial diff: ${d.bytes_returned} of ${d.bytes_total} bytes. Approval disabled.`;
+  for(const line of d.patch.split('\n')){
    const row=document.createElement('div');
    row.className=({'+':'add','-':'del','@':'loc'})[line[0]]||'';
    row.textContent=line;
    $('patch').append(row);
   }
-  $('state').textContent=approved?'Approved':passed?'Awaiting approval':'Approval blocked';
+  $('state').textContent=requested?'Changes requested':approved?'Approved':passed&&!d.truncated?'Awaiting approval':'Approval blocked';
   $('approve').textContent=approved?'Approved':passed?'Approve '+evidence_digest.slice(-10):'Checks required';
-  $('approve').onclick=async()=>{
+  async function decide(action,payload){
+   $('request').disabled=true;
+   $('comment').oninput=null;
    $('approve').disabled=true;
    $('reload').disabled=true;
    try {
-    const r=await fetch(api+'/approve',{method:'POST',headers:{'Content-Type':'application/json'},body});
+    const r=await fetch(api+'/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:payload});
     if(r.status===409) return load('Review changed. Nothing approved by this click. Inspect the refreshed evidence before approving again.');
-    if(!r.ok) throw Error('Approval failed: '+r.status);
+    if(!r.ok) throw Error('Decision failed: '+r.status);
+    $('comment').value='';
     await load();
    } catch(e){$('notice').textContent=e.message+' · Refresh to confirm status.'; $('reload').disabled=false;}
   };
-  $('approve').disabled=!passed||approved;
+  $('approve').onclick=()=>decide('approve',body);
+  $('approve').disabled=!passed||approved||requested||d.truncated;
+  $('comment').oninput=()=>{
+   $('request').disabled=!fresh||requested||!$('comment').value.trim();
+  };
+  $('comment').oninput();
+  $('request').onclick=()=>decide('request-changes',JSON.stringify({...JSON.parse(body),comment:$('comment').value.trim()}));
  } catch(e){$('state').textContent='Review unavailable';$('notice').textContent=e.message;}
  finally{$('reload').disabled=false;}
 }
-$('reload').onclick=()=>load();load();
+async function queue(){
+ $('queue').hidden=false;
+ $('state').textContent='Review queue';
+ const params=new URLSearchParams(location.search);
+ const state=params.get('filter')||'pending_review';
+ for(const key of ['pending_review','changes_requested','none','stale','approved'])
+  $('filter').add(new Option(key.replaceAll('_',' '),key,false,key===state));
+ $('filter').onchange=()=>location.search=new URLSearchParams({filter:$('filter').value});
+ const query=new URLSearchParams({approval_state:state,limit:50});
+ if(params.has('cursor')) query.set('cursor',params.get('cursor'));
+ const response=await fetch('/review/queue?'+query,{cache:'no-store'});
+ if(!response.ok) throw Error('Queue unavailable: '+response.status);
+ const {items,next_cursor}=await response.json();
+ for(const item of items){
+  const a=document.createElement('a');
+  a.href='?id='+encodeURIComponent(item.work_order_id);
+  const checks=item.required_checks_summary;
+  a.textContent=`${item.work_order_id} · ${item.repo} · ${item.candidate_sha.slice(0,10)} · ${checks.passed}/${checks.required} passed · ${checks.failed} failed · ${item.decision_reason||item.approval_state}`;
+  $('items').append(a);
+ }
+ if(!items.length) $('items').textContent='No matching work orders.';
+ if(next_cursor){
+  $('next').hidden=false;
+  $('next').href='?'+new URLSearchParams({filter:state,cursor:next_cursor});
+ }
+}
+if(id){
+ document.querySelector('main').hidden=false;
+ $('reload').onclick=()=>load();load();
+}else queue().catch(e=>$('notice').textContent=e.message);
 </script></html>

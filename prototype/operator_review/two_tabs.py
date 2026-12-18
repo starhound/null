@@ -7,7 +7,7 @@ from pathlib import Path
 from test_factory_fixture import Client, REPO, create_server, git, run_worker, short_sha, test_revision_for
 
 HERE = Path(__file__).resolve().parent
-assert short_sha('HEAD') == '0a5c9c1c37d3da7a5e13f46ba4eaca9475867edd', 'Use the pinned API worktree in README.md'
+assert short_sha('HEAD') == 'f7298ecb1ba81058fca79c4f7567e83fe947b427', 'Use the pinned API worktree in README.md'
 base, code = map(short_sha, ['7d1cd99', '9c8d7cb'])
 path = 'prototype/shell_session/test_input_handoff.py'
 files = [{'path': path, 'content': git('show', f'{code}:{path}')}]
@@ -28,8 +28,7 @@ def run(role, name):
 with tempfile.TemporaryDirectory() as tmp:
     server, _ = create_server(Path(tmp) / 'review.db')
     url = f'http://127.0.0.1:{server.server_port}'
-    assets = {'/review': ('text/html', (HERE / 'index.html').read_bytes()),
-              f'/diff/{base}/{code}': ('text/plain', git('diff', base, code).encode())}
+    assets = {'/review': ('text/html', (HERE / 'index.html').read_bytes())}
 
     class Review(server.RequestHandlerClass):
         def do_GET(self):
@@ -49,6 +48,12 @@ with tempfile.TemporaryDirectory() as tmp:
         client.create_work_order({'id': 'scanner', 'repo': str(REPO), 'baseline_sha': base,
                                   'candidate_sha': code, 'test_files': files,
                                   'test_revision': test_revision_for(files), 'required_checks': [check]})
+        client.create_work_order({'id': 'failed', 'repo': str(REPO), 'baseline_sha': code,
+                                  'candidate_sha': base, 'test_files': files,
+                                  'test_revision': test_revision_for(files), 'required_checks': [check]})
+        client.create_run('failed', {'role': 'candidate', 'run_id': 'failed-run'})
+        run_worker(url, 'failed-run', 'review-fixture')
+        assert client.get_work_order('failed')['candidate']['status'] == 'failed'
         run('baseline', 'base')
         first = run('candidate', 'first')
         with subprocess.Popen(['node', str(HERE / 'two_tabs.cjs'), url, first],
@@ -74,7 +79,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 if browser.poll() is None:
                     browser.kill()
         result = client.get_work_order('scanner')
-        assert result['approval_state'] == 'approved'
+        assert result['approval_state'] == 'changes_requested'
+        assert result['change_request']['comment'] == 'Review scanner coverage'
+        assert result['approval_history'][-1]['supersession_reason'] == 'changes_requested'
+        assert client.get_work_order('failed')['change_request']['comment'] == 'Fix the scanner'
         assert [x['evidence_digest'] for x in result['approval_history']] == [second, third]
         assert result['candidate']['run_id'] == 'third'
         print('PASS: stale 409; explicit approval; evidence_changed; replacement approved without rerun')
