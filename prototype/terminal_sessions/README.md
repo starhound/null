@@ -78,10 +78,42 @@ Session view: `session_id`, `label`, `argv`, `cwd`, `run_id`,
 - Reconnect uses a fresh WS to the same `session_id`; the replay restores the
   screen state. If `replay_truncated` is true, the product should supply a
   server-side grid snapshot (current ring is bounded replay for the prototype).
-- Security (product): same-origin UI + daemon, secure session cookie + CSRF on
-  review mutations, strict `Origin` check on the WebSocket handshake; no bearer
-  tokens in browser JS. Fixture supports `--allowed-origin <origin>` and rejects
-  mismatched/missing Origin when set; tests omit Origin as a non-browser client.
+- Security: see Auth gate below. Fixture mode is loopback-only and
+  unauthenticated; product mode refuses to start without an explicit token file
+  + allowed origin and enforces cookie/CSRF/Origin on every request/upgrade.
+
+## Auth gate (product mode)
+
+`fixture-none` (default) always binds `127.0.0.1` only — there is no `--host`
+flag — and prints `"auth":{"mode":"fixture-none","loopback_only":true}` at
+startup. Use it only for local development/tests; never put it behind a proxy
+or connect it to a network-facing product UI.
+
+Product mode is an explicit startup gate:
+
+```sh
+chmod 600 /path/to/auth.token      # >= 16 chars; group/world-readable refused
+python3 session_daemon.py \
+  --auth-mode product \
+  --token-file /path/to/auth.token \
+  --allowed-origin http://127.0.0.1:PORT
+```
+
+- Missing `--token-file`, missing `--allowed-origin`, missing token file, or
+  loose permissions cause a non-zero exit before binding a port.
+- HTTP requests need either `Authorization: Bearer <token>` (local API/tooling)
+  or a session cookie. `POST /auth/session` with the bearer token exchanges it
+  for an `HttpOnly; SameSite=Strict` session cookie plus a CSRF token/cookie
+  (`csrf_token` in the JSON response). Browser JS never receives the bearer
+  token; the same-origin product shell/launcher owns that exchange. Put
+  `Secure` on both cookies when serving over HTTPS.
+- Cookie-authenticated `POST`/`DELETE` require both `X-CSRF-Token` and the exact
+  `Origin`; missing/wrong returns `403 csrf_failed` / `403 bad_origin`.
+  Unauthenticated requests return `401`.
+- WebSocket upgrades require valid auth and, in product mode, the exact
+  `Origin` header (`401 unauthorized` / `403 bad_origin` before 101).
+- Sessions are daemon-memory and TTL-bound (12 h in the reference). Restarting
+  the daemon invalidates them; it is a loopback reference, not a TLS terminator.
 
 ## Interpreter notes
 
@@ -101,4 +133,6 @@ Covers: live list after spawn; WS attach/replay; writer input reaches the PTY;
 detach keeps same PID and session running; reattach replays prior output and
 continues process state (N=1 then N=2); resize event changes live PTY size;
 observer input/resize rejected; `take_control` transfer; writer disconnect
-auto-promotes the observer.
+auto-promotes the observer; fixture loopback-only startup; product-mode startup
+refuses missing/insecurely-permissioned auth config; 401/403 gates for HTTP,
+CSRF, Origin, and WebSocket upgrades; cookie exchange and writer attach.

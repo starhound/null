@@ -42,19 +42,41 @@ for line in sys.stdin:
 '''
 
 
-def http_json(url: str, method: str = "GET", payload: dict | None = None) -> tuple[int, dict]:
+def http_call(
+    url: str,
+    method: str = "GET",
+    payload: dict | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[int, dict, dict]:
     data = json.dumps(payload).encode() if payload is not None else None
-    req = request.Request(url, data=data, method=method, headers={"Content-Type": "application/json"} if data else {})
+    merged = {"Content-Type": "application/json"} if data else {}
+    merged.update(headers or {})
+    req = request.Request(url, data=data, method=method, headers=merged)
     try:
         with request.urlopen(req, timeout=5) as resp:
             raw = resp.read().decode()
-            return resp.status, json.loads(raw) if raw else {}
+            return resp.status, json.loads(raw) if raw else {}, response_headers(resp.headers)
     except error.HTTPError as exc:
         raw = exc.read().decode()
         try:
-            return exc.code, json.loads(raw)
+            body = json.loads(raw)
         except json.JSONDecodeError:
-            return exc.code, {"raw": raw}
+            body = {"raw": raw}
+        return exc.code, body, response_headers(exc.headers)
+
+
+def response_headers(headers) -> dict[str, object]:
+    out: dict[str, object] = {"_cookies": headers.get_all("Set-Cookie") or []}
+    for k, v in headers.items():
+        out[k.lower()] = v
+    return out
+
+
+def http_json(
+    url: str, method: str = "GET", payload: dict | None = None, headers: dict[str, str] | None = None
+) -> tuple[int, dict]:
+    status, body, _ = http_call(url, method, payload, headers)
+    return status, body
 
 
 @contextlib.contextmanager
@@ -91,12 +113,15 @@ class WsTestClient:
         self.closed = False
 
     @classmethod
-    async def connect(cls, base_url: str, session_id: str, client_id: str) -> "WsTestClient":
+    async def connect(
+        cls, base_url: str, session_id: str, client_id: str, headers: dict[str, str] | None = None
+    ) -> "WsTestClient":
         hostport = base_url.split("://", 1)[1].rstrip("/")
         host, port = hostport.split(":")
         reader, writer = await asyncio.open_connection(host, int(port))
         path = f"/sessions/{session_id}/pty?client_id={client_id}"
         key = base64.b64encode(os.urandom(16)).decode()
+        extra = "".join(f"{k}: {v}\r\n" for k, v in (headers or {}).items())
         writer.write(
             (
                 f"GET {path} HTTP/1.1\r\n"
@@ -104,7 +129,8 @@ class WsTestClient:
                 "Upgrade: websocket\r\n"
                 "Connection: Upgrade\r\n"
                 f"Sec-WebSocket-Key: {key}\r\n"
-                "Sec-WebSocket-Version: 13\r\n\r\n"
+                "Sec-WebSocket-Version: 13\r\n"
+                f"{extra}\r\n"
             ).encode()
         )
         await writer.drain()
@@ -363,11 +389,238 @@ async def test_writer_lease() -> list[str]:
     return notes
 
 
+@contextlib.contextmanager
+def spawn_daemon(extra_args: list[str] | None = None, port: int = 0):
+    proc = subprocess.Popen(
+        [sys.executable, str(DAEMON), "--port", str(port), *(extra_args or [])],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        line = proc.stdout.readline()
+        if not line:
+            raise AssertionError(f"daemon failed to start: {proc.stderr.read() if proc.stderr else ''}")
+        info = json.loads(line)
+        yield proc, info
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+def free_port() -> int:
+    import socket
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+async def ws_handshake_status(base_url: str, session_id: str, headers: dict[str, str]) -> int:
+    hostport = base_url.split("://", 1)[1].rstrip("/")
+    host, port = hostport.split(":")
+    reader, writer = await asyncio.open_connection(host, int(port))
+    key = base64.b64encode(os.urandom(16)).decode()
+    extra = "".join(f"{k}: {v}\r\n" for k, v in headers.items())
+    writer.write(
+        (
+            f"GET /sessions/{session_id}/pty?client_id=probe HTTP/1.1\r\n"
+            f"Host: {host}:{port}\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            f"Sec-WebSocket-Key: {key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n"
+            f"{extra}\r\n"
+        ).encode()
+    )
+    await writer.drain()
+    head = await reader.readuntil(b"\r\n\r\n")
+    status = int(head.split(b" ", 2)[1].decode())
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except Exception:  # noqa: BLE001
+        pass
+    return status
+
+
+async def test_auth_gate_and_loopback_only() -> list[str]:
+    notes: list[str] = []
+    with tempfile.TemporaryDirectory() as td:
+        # Fixture is loopback-only and explicitly unauthenticated; no --host override.
+        with spawn_daemon([]) as (_proc, info):
+            assert info["bind"] == "127.0.0.1"
+            assert info["auth"]["mode"] == "fixture-none"
+            assert info["auth"]["loopback_only"] is True
+            assert info["url"].startswith("http://127.0.0.1:")
+        notes.append("fixture starts bound to 127.0.0.1 only; auth mode reported as fixture-none")
+        res = subprocess.run(
+            [sys.executable, str(DAEMON), "--host", "0.0.0.0"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert res.returncode != 0 and "unrecognized arguments" in (res.stderr + res.stdout)
+
+        # Product mode refuses to start without an explicit auth config.
+        res = subprocess.run(
+            [sys.executable, str(DAEMON), "--auth-mode", "product"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert res.returncode != 0 and "token-file" in res.stderr
+        token = "fixture-product-token-0123456789abcdef"
+        token_file = Path(td) / "auth.token"
+        token_file.write_text(token + "\n")
+        os.chmod(token_file, 0o600)
+        res = subprocess.run(
+            [sys.executable, str(DAEMON), "--auth-mode", "product", "--token-file", str(token_file)],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert res.returncode != 0 and "allowed-origin" in res.stderr
+        bad_file = Path(td) / "bad.token"
+        bad_file.write_text(token + "\n")
+        os.chmod(bad_file, 0o644)
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(DAEMON),
+                "--auth-mode",
+                "product",
+                "--token-file",
+                str(bad_file),
+                "--allowed-origin",
+                "http://127.0.0.1:9",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        assert res.returncode != 0 and "owner-only" in res.stderr
+        notes.append("product mode refuses missing token-file/origin and rejects a group/world-readable token file")
+
+        port = free_port()
+        origin = f"http://127.0.0.1:{port}"
+        with spawn_daemon(
+            ["--auth-mode", "product", "--token-file", str(token_file), "--allowed-origin", origin],
+            port=port,
+        ) as (_proc, info):
+            assert info["bind"] == "127.0.0.1" and info["auth"]["mode"] == "product"
+            url = info["url"]
+            payload = {"session_id": "s-auth", "argv": [sys.executable, "-c", "import time; time.sleep(5)"], "cwd": td}
+            status, _, _ = http_call(url + "/sessions")
+            assert status == 401, status
+            status, _, _ = http_call(
+                url + "/sessions", "POST", payload, headers={"Authorization": "Bearer wrong-token"}
+            )
+            assert status == 401, status
+            status, view, _ = http_call(
+                url + "/sessions", "POST", payload, headers={"Authorization": f"Bearer {token}"}
+            )
+            assert status == 201 and view["session_id"] == "s-auth", (status, view)
+
+            status, body, hdr = http_call(
+                url + "/auth/session",
+                "POST",
+                None,
+                headers={"Authorization": f"Bearer {token}", "Origin": origin},
+            )
+            assert status == 200 and body["authenticated"] is True and body["csrf_token"], (status, body)
+            cookies = hdr["_cookies"]
+            assert len(cookies) == 2 and any("HttpOnly" in c for c in cookies), cookies
+            cookie_header = "; ".join(c.split(";", 1)[0] for c in cookies)
+            csrf = body["csrf_token"]
+
+            status, listing, _ = http_call(url + "/sessions", headers={"Cookie": cookie_header})
+            assert status == 200 and any(s["session_id"] == "s-auth" for s in listing["sessions"])
+            notes.append("product mode: unauthenticated/wrong-bearer HTTP → 401; bearer seeds; /auth/session issues HttpOnly session + CSRF cookies")
+
+            payload2 = {
+                "session_id": "s-auth-cookie",
+                "argv": [sys.executable, "-c", "import time; time.sleep(5)"],
+                "cwd": td,
+            }
+            status, body, _ = http_call(
+                url + "/sessions", "POST", payload2, headers={"Cookie": cookie_header, "Origin": origin}
+            )
+            assert status == 403 and body.get("error") == "csrf_failed", (status, body)
+            status, body, _ = http_call(
+                url + "/sessions",
+                "POST",
+                payload2,
+                headers={"Cookie": cookie_header, "X-CSRF-Token": csrf},
+            )
+            assert status == 403 and body.get("error") == "bad_origin", (status, body)
+            status, body, _ = http_call(
+                url + "/sessions",
+                "POST",
+                payload2,
+                headers={
+                    "Cookie": cookie_header,
+                    "X-CSRF-Token": csrf,
+                    "Origin": "http://evil.example",
+                },
+            )
+            assert status == 403 and body.get("error") == "bad_origin", (status, body)
+            status, view, _ = http_call(
+                url + "/sessions",
+                "POST",
+                payload2,
+                headers={"Cookie": cookie_header, "X-CSRF-Token": csrf, "Origin": origin},
+            )
+            assert status == 201 and view["session_id"] == "s-auth-cookie", (status, view)
+            notes.append("cookie mutations require CSRF token and exact same-origin header; missing/wrong rejected")
+
+            assert await ws_handshake_status(url, "s-auth-cookie", {}) == 401
+            assert await ws_handshake_status(url, "s-auth-cookie", {"Cookie": cookie_header}) == 403
+            assert (
+                await ws_handshake_status(
+                    url,
+                    "s-auth-cookie",
+                    {"Cookie": cookie_header, "Origin": "http://evil.example"},
+                )
+                == 403
+            )
+            ws = await WsTestClient.connect(
+                url,
+                "s-auth-cookie",
+                "auth-tab",
+                headers={"Cookie": cookie_header, "Origin": origin},
+            )
+            await ws.wait_control("attached", writer=True)
+            await ws.close()
+            notes.append("WebSocket handshake: no auth → 401; missing/wrong Origin → 403; cookie+same-origin → 101 + writer attach")
+
+            status, _, _ = http_call(
+                url + "/sessions/s-auth-cookie",
+                "DELETE",
+                headers={"Cookie": cookie_header, "X-CSRF-Token": csrf, "Origin": origin},
+            )
+            assert status == 200, status
+            status, _, _ = http_call(
+                url + "/sessions/s-auth", "DELETE", headers={"Authorization": f"Bearer {token}"}
+            )
+            assert status == 200, status
+    return notes
+
+
 def main() -> int:
     failed = 0
     for name, fn in [
         ("test_live_list_transport_and_reattach", test_live_list_transport_and_reattach),
         ("test_writer_lease", test_writer_lease),
+        ("test_auth_gate_and_loopback_only", test_auth_gate_and_loopback_only),
     ]:
         t0 = time.monotonic()
         try:

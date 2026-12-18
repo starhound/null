@@ -46,11 +46,14 @@ import base64
 import errno
 import fcntl
 import hashlib
+import hmac
 import json
 import os
 import pty
 import re
+import secrets
 import signal
+import stat
 import struct
 import sys
 import termios
@@ -61,12 +64,19 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+BIND_HOST = "127.0.0.1"  # fixture is loopback-only by construction
+AUTH_FIXTURE = "fixture-none"
+AUTH_PRODUCT = "product"
+SESSION_COOKIE = "fnull_session"
+CSRF_COOKIE = "fnull_csrf"
+SESSION_TTL_SECONDS = 12 * 3600
 REASONS = {
     101: "Switching Protocols",
     200: "OK",
     201: "Created",
     204: "No Content",
     400: "Bad Request",
+    401: "Unauthorized",
     403: "Forbidden",
     404: "Not Found",
     409: "Conflict",
@@ -139,7 +149,7 @@ async def _read_ws_message(reader: asyncio.StreamReader, writer: asyncio.StreamW
             return message_opcode, b"".join(fragments)
 
 
-def _http_response(status: int, payload: Any = None) -> bytes:
+def _http_response(status: int, payload: Any = None, extra_headers: list[tuple[str, str]] | None = None) -> bytes:
     if payload is None:
         body = b""
     else:
@@ -150,9 +160,10 @@ def _http_response(status: int, payload: Any = None) -> bytes:
         f"Content-Length: {len(body)}",
         "Cache-Control: no-store",
         "Connection: close",
-        "",
-        "",
     ]
+    for name, value in extra_headers or []:
+        lines.append(f"{name}: {value}")
+    lines.extend(["", ""])
     return "\r\n".join(lines).encode() + body
 
 
@@ -558,10 +569,97 @@ class PtySession:
 
 
 class SessionDaemon:
-    def __init__(self, max_history_bytes: int = 1 << 20, allowed_origin: str | None = None):
+    def __init__(
+        self,
+        max_history_bytes: int = 1 << 20,
+        allowed_origin: str | None = None,
+        *,
+        auth_mode: str = AUTH_FIXTURE,
+        auth_token: str | None = None,
+    ):
         self.sessions: dict[str, PtySession] = {}
         self.max_history_bytes = max_history_bytes
         self.allowed_origin = allowed_origin
+        self.auth_mode = auth_mode
+        self.auth_token = auth_token
+        self.auth_sessions: dict[str, dict[str, Any]] = {}
+
+    # -- auth gate -----------------------------------------------------------
+    def auth_info(self) -> dict[str, Any]:
+        return {
+            "mode": self.auth_mode,
+            "loopback_only": True,
+            "bind": BIND_HOST,
+            "origin_required": self.auth_mode == AUTH_PRODUCT,
+        }
+
+    @staticmethod
+    def _parse_cookies(headers: dict[str, str]) -> dict[str, str]:
+        out: dict[str, str] = {}
+        for part in headers.get("cookie", "").split(";"):
+            name, sep, value = part.strip().partition("=")
+            if sep and name:
+                out[name] = value
+        return out
+
+    @staticmethod
+    def _bearer(headers: dict[str, str]) -> str | None:
+        raw = headers.get("authorization", "")
+        if raw.lower().startswith("bearer "):
+            return raw[7:].strip() or None
+        return None
+
+    def _cookie_session(self, headers: dict[str, str]) -> tuple[str, dict[str, Any]] | None:
+        sid = self._parse_cookies(headers).get(SESSION_COOKIE)
+        if not sid:
+            return None
+        info = self.auth_sessions.get(sid)
+        if info is None:
+            return None
+        if float(info.get("expires_at", 0)) <= time.time():
+            self.auth_sessions.pop(sid, None)
+            return None
+        info["last_seen"] = time.time()
+        return sid, info
+
+    def _authenticate(self, headers: dict[str, str]) -> dict[str, Any] | None:
+        if self.auth_mode != AUTH_PRODUCT:
+            return {"kind": "fixture"}
+        token = self._bearer(headers)
+        if token is not None and self.auth_token is not None and hmac.compare_digest(token, self.auth_token):
+            return {"kind": "bearer"}
+        cookie = self._cookie_session(headers)
+        if cookie is not None:
+            sid, info = cookie
+            return {"kind": "cookie", "session_id": sid, "csrf": info["csrf"]}
+        return None
+
+    def _origin_ok(self, headers: dict[str, str]) -> bool:
+        if self.auth_mode == AUTH_PRODUCT:
+            return self.allowed_origin is not None and headers.get("origin") == self.allowed_origin
+        if self.allowed_origin is not None:
+            return headers.get("origin") == self.allowed_origin
+        return True
+
+    def _csrf_ok(self, headers: dict[str, str], auth: dict[str, Any]) -> bool:
+        if auth["kind"] != "cookie":
+            return True
+        supplied = headers.get("x-csrf-token", "")
+        cookie_csrf = self._parse_cookies(headers).get(CSRF_COOKIE, "")
+        expected = str(auth["csrf"])
+        return bool(
+            supplied
+            and cookie_csrf
+            and hmac.compare_digest(supplied, expected)
+            and hmac.compare_digest(cookie_csrf, expected)
+        )
+
+    def _issue_session_cookie(self) -> tuple[str, str]:
+        sid = secrets.token_urlsafe(32)
+        csrf = secrets.token_urlsafe(32)
+        now = time.time()
+        self.auth_sessions[sid] = {"csrf": csrf, "created_at": now, "last_seen": now, "expires_at": now + SESSION_TTL_SECONDS}
+        return sid, csrf
 
     # -- HTTP API ------------------------------------------------------------
     async def handle_conn(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
@@ -575,6 +673,51 @@ class SessionDaemon:
             parsed = urlparse(target)
             path = parsed.path.rstrip("/") or "/"
             query = parse_qs(parsed.query)
+
+            if path == "/auth/session" and method == "POST":
+                if self.auth_mode != AUTH_PRODUCT:
+                    writer.write(_http_response(400, {"error": "auth_not_enabled"}))
+                    await writer.drain()
+                    return
+                token = self._bearer(headers)
+                if token is None or self.auth_token is None or not hmac.compare_digest(token, self.auth_token):
+                    writer.write(_http_response(401, {"error": "unauthorized"}))
+                    await writer.drain()
+                    return
+                if "origin" in headers and self.allowed_origin is not None and headers.get("origin") != self.allowed_origin:
+                    writer.write(_http_response(403, {"error": "bad_origin"}))
+                    await writer.drain()
+                    return
+                sid, csrf = self._issue_session_cookie()
+                max_age = SESSION_TTL_SECONDS
+                cookie_headers = [
+                    ("Set-Cookie", f"{SESSION_COOKIE}={sid}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}"),
+                    ("Set-Cookie", f"{CSRF_COOKIE}={csrf}; SameSite=Strict; Path=/; Max-Age={max_age}"),
+                ]
+                writer.write(
+                    _http_response(
+                        200,
+                        {"authenticated": True, "csrf_token": csrf, "expires_in": max_age},
+                        extra_headers=cookie_headers,
+                    )
+                )
+                await writer.drain()
+                return
+
+            auth = self._authenticate(headers)
+            if auth is None:
+                writer.write(_http_response(401, {"error": "unauthorized"}))
+                await writer.drain()
+                return
+            if method in ("POST", "DELETE") and auth["kind"] == "cookie":
+                if not self._origin_ok(headers):
+                    writer.write(_http_response(403, {"error": "bad_origin"}))
+                    await writer.drain()
+                    return
+                if not self._csrf_ok(headers, auth):
+                    writer.write(_http_response(403, {"error": "csrf_failed"}))
+                    await writer.drain()
+                    return
 
             if path == "/sessions" and method == "GET":
                 writer.write(_http_response(200, {"sessions": [s.view() for s in self.sessions.values()]}))
@@ -612,12 +755,10 @@ class SessionDaemon:
                     return
             pm = re.fullmatch(r"/sessions/([^/]+)/pty", path)
             if pm and headers.get("upgrade", "").lower() == "websocket":
-                if self.allowed_origin is not None:
-                    origin = headers.get("origin")
-                    if origin != self.allowed_origin:
-                        writer.write(_http_response(403, {"error": "bad_origin"}))
-                        await writer.drain()
-                        return
+                if (self.auth_mode == AUTH_PRODUCT or self.allowed_origin is not None) and not self._origin_ok(headers):
+                    writer.write(_http_response(403, {"error": "bad_origin"}))
+                    await writer.drain()
+                    return
                 session = self.sessions.get(pm.group(1))
                 if session is None:
                     writer.write(_http_response(404, {"error": "session_not_found"}))
@@ -726,11 +867,27 @@ class SessionDaemon:
         self.sessions.clear()
 
 
-async def amain(args: argparse.Namespace) -> None:
-    daemon = SessionDaemon(max_history_bytes=args.max_history_bytes, allowed_origin=args.allowed_origin)
-    server = await asyncio.start_server(daemon.handle_conn, "127.0.0.1", args.port)
+async def amain(args: argparse.Namespace, auth_token: str | None = None) -> None:
+    daemon = SessionDaemon(
+        max_history_bytes=args.max_history_bytes,
+        allowed_origin=args.allowed_origin,
+        auth_mode=args.auth_mode,
+        auth_token=auth_token,
+    )
+    server = await asyncio.start_server(daemon.handle_conn, BIND_HOST, args.port)
     port = server.sockets[0].getsockname()[1]
-    print(json.dumps({"url": f"http://127.0.0.1:{port}", "port": port, "pid": os.getpid()}), flush=True)
+    print(
+        json.dumps(
+            {
+                "url": f"http://{BIND_HOST}:{port}",
+                "port": port,
+                "pid": os.getpid(),
+                "bind": BIND_HOST,
+                "auth": daemon.auth_info(),
+            }
+        ),
+        flush=True,
+    )
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -754,8 +911,28 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--max-history-bytes", type=int, default=1 << 20)
     parser.add_argument("--allowed-origin", default=os.environ.get("FACTORY_ALLOWED_ORIGIN"))
+    parser.add_argument("--auth-mode", choices=[AUTH_FIXTURE, AUTH_PRODUCT], default=AUTH_FIXTURE)
+    parser.add_argument("--token-file", default=None)
     args = parser.parse_args()
-    asyncio.run(amain(args))
+    auth_token: str | None = None
+    if args.auth_mode == AUTH_PRODUCT:
+        if not args.token_file:
+            parser.error(
+                "--auth-mode product requires --token-file (owner-only secret file); "
+                "fixture-none is loopback-only and has no authentication"
+            )
+        if not args.allowed_origin:
+            parser.error("--auth-mode product requires --allowed-origin http://127.0.0.1:<port>")
+        path = Path(args.token_file)
+        if not path.is_file():
+            parser.error(f"token file not found: {path}")
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode & 0o077:
+            parser.error("token file must be owner-only (chmod 600)")
+        auth_token = path.read_text(encoding="utf-8").strip()
+        if len(auth_token) < 16:
+            parser.error("auth token must be at least 16 characters")
+    asyncio.run(amain(args, auth_token))
 
 
 if __name__ == "__main__":
