@@ -4,10 +4,11 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
-from test_factory_fixture import Client, REPO, create_server, git, run_worker, short_sha, test_revision_for
+from server import create_server
+from test_factory_fixture import Client, REPO, git, run_worker, short_sha, test_revision_for
 
 HERE = Path(__file__).resolve().parent
-assert short_sha('HEAD') == '4cb5e966e3cf2dc11bea60a5471c7546e61c1942', 'Use the pinned API worktree in README.md'
+assert short_sha('HEAD') == '81cc00599c21300b8281f1a92e2823f109e20a4e', 'Use the pinned API worktree in README.md'
 base, code = map(short_sha, ['7d1cd99', '9c8d7cb'])
 path = 'prototype/shell_session/test_input_handoff.py'
 files = [{'path': path, 'content': git('show', f'{code}:{path}')}]
@@ -28,7 +29,11 @@ def run(role, name):
 with tempfile.TemporaryDirectory() as tmp:
     server, _ = create_server(Path(tmp) / 'review.db')
     url = f'http://127.0.0.1:{server.server_port}'
-    assets = {'/review': ('text/html', (HERE / 'index.html').read_bytes())}
+    assets = {
+        '/review': ('text/html', (HERE / 'index.html').read_bytes()),
+        '/review/panel.js': ('text/javascript', (HERE / 'panel.js').read_bytes()),
+        '/review/panel.css': ('text/css', (HERE / 'panel.css').read_bytes()),
+    }
 
     class Review(server.RequestHandlerClass):
         def do_GET(self):
@@ -38,6 +43,10 @@ with tempfile.TemporaryDirectory() as tmp:
             mime, data = assets[path]
             self.send_response(200)
             self.send_header('Content-Type', mime + '; charset=utf-8')
+            self.send_header('Content-Security-Policy', "default-src 'self'; object-src 'none'; "
+                             "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+            self.send_header('X-Content-Type-Options', 'nosniff')
+            self.send_header('Cache-Control', 'no-store')
             self.end_headers()
             self.wfile.write(data)
 

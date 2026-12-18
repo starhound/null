@@ -7,6 +7,12 @@ const [url, first] = process.argv.slice(2);
   const ctx = await browser.newContext();
   ctx.setDefaultTimeout(8000);
   const posts = [];
+  const origins = new Set();
+  ctx.on('request', req => origins.add(new URL(req.url()).origin));
+  const cors = [];
+  ctx.on('response', res => {
+   if(res.headers()['access-control-allow-origin']) cors.push(res.url());
+  });
   ctx.on('request', req => {if(req.method()==='POST') posts.push(req.postDataJSON().evidence_digest)});
   const [a,b] = await Promise.all([ctx.newPage(),ctx.newPage()]);
   async function ready(page,digest){
@@ -79,5 +85,8 @@ const [url, first] = process.argv.slice(2);
   await request('Fix the scanner');
   await b.goto(url+'/review');
   await b.waitForFunction(()=>document.querySelector('#items').textContent==='No matching work orders.');
+  assert.deepEqual([...origins],[url]);
+  assert.deepEqual(cors,[]);
+  console.error('PASS: all panel requests same-origin; no CORS response grants');
  } finally {await browser.close()}
 })();
