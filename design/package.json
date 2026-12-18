@@ -1,0 +1,7 @@
+{
+  "dependencies": {
+    "@open-pencil/core": "0.18.0",
+    "@open-pencil/fig": "0.18.0",
+    "@open-pencil/scene-graph": "0.18.0"
+  }
+}

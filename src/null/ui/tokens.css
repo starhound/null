@@ -1,0 +1,7 @@
+:root {
+  --canvas:#090e14; --surface:#101720; --raised:#18222e; --line:#263444;
+  --ink:#e2eaf1; --muted:#a3b1c1; --accent:#71f3be; --info:#81caff;
+  --failure:#ff967d; --positive:#10372d; --negative:#391f24; --gold:#ffcf7d;
+  --mono: 'Cascadia Mono', Consolas, monospace;
+  --sans: 'Segoe UI', 'Liberation Sans', Arial, sans-serif;
+}
