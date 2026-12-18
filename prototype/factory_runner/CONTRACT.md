@@ -29,16 +29,19 @@ Existing fields stay: `id`, `repo`, `baseline_sha`, `candidate_sha`,
 
 **Enum additions are intentional (pinned by contract tests):** the earlier
 four-state / four-reason list predated `request_changes`. v1 state space is now
-`approval_state ∈ {none, pending_review, approved, stale, changes_requested}`
-and supersession reasons include `changes_requested` alongside
-`candidate_changed`, `test_revision_changed`, `required_checks_changed`, and
-`evidence_changed`. A failed candidate run keeps its failed evidence digest in
-`evidence_digest` so `request_changes` can bind it (`approve` still returns
-`409 fresh_evidence_required`).
+`approval_state ∈ {none, pending_review, checks_failed, approved, stale,
+changes_requested}` and supersession reasons include `changes_requested`
+alongside `candidate_changed`, `test_revision_changed`,
+`required_checks_changed`, and `evidence_changed`. `none` means no fresh
+candidate evidence yet; `checks_failed` means fresh evidence exists but the
+candidate run failed. A failed candidate run keeps its failed evidence digest
+in `evidence_digest` so `request_changes` can bind it (`approve` returns
+`409 fresh_evidence_required`); a failed rerun against an active approval
+supersedes it with `evidence_changed` and ends in `checks_failed`.
 
 Additions for change requests:
 
-- `approval_state ∈ {none, pending_review, approved, stale, changes_requested}`.
+- `approval_state ∈ {none, pending_review, checks_failed, approved, stale, changes_requested}`.
 - `decision_reason: string | null` — `null` for a first review; otherwise the
   trigger for the current pending state (`candidate_changed`,
   `test_revision_changed`, `required_checks_changed`, `evidence_changed`,
@@ -67,7 +70,10 @@ Both endpoints atomically verify against the current work order:
 4. `approve` additionally requires that candidate run's `status == "passed"`,
    else `409` reason `fresh_evidence_required`.
    `request-changes` **accepts passed or failed fresh evidence** — requesting
-   changes on failing checks is a legitimate operator action.
+   changes on failing checks is a legitimate operator action. A failed fresh
+   candidate run puts the work order in `checks_failed` (still evidence-bound,
+   still in the default queue), and `request_changes` moves it to
+   `changes_requested`.
 5. The check and the write happen in one transaction; an old tab cannot approve
    or request changes on evidence it no longer sees.
 
@@ -110,8 +116,11 @@ pending_review → review`.
 
 ## `GET /review/queue`
 
-Query: `approval_state` (comma-separated; default `pending_review`), `limit`
-(default 50, max 200), `cursor` (opaque). Sorted newest `updated_at` first.
+Query: `approval_state` (comma-separated exact filter), `limit` (default 50,
+max 200), `cursor` (opaque). When `approval_state` is omitted the queue
+returns **actionable** items only: `pending_review` and `checks_failed`
+(so failed candidates are discoverable in the home screen without knowing
+internal enum names). Sorted newest `updated_at` first.
 
 ```json
 {

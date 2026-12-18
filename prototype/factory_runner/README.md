@@ -100,9 +100,11 @@ The queue schema here is a small reference implementation of the contract —
    comment stays in `change_requests` history. Failed fresh evidence: approve →
    409 `fresh_evidence_required`, request-changes accepted and evidence digest
    preserved.
-5. **Queue + diff contract:** default `GET /review/queue` lists
-   `pending_review` items with `evidence_digest`, `decision_reason` (`null`
-   first review, `evidence_changed` after E1→E2), required-checks summary;
+5. **Queue + diff contract:** default `GET /review/queue` lists actionable
+   items (`pending_review` + `checks_failed`) with `evidence_digest`,
+   `decision_reason` (`null` first review, `evidence_changed` after E1→E2),
+   required-checks summary; failed fresh evidence appears as `checks_failed`
+   with `failed: 1` and leaves the queue after `request_changes`;
    filter/state validation and pagination; `GET /work_orders/{id}/diff` returns
    a unified diff bound to baseline/candidate, file statuses, explicit
    `max_bytes` truncation metadata, and a full-diff `diff_sha256` that is

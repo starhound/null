@@ -658,21 +658,16 @@ def submit(store: Store, run_id: str, payload: dict[str, Any]) -> dict[str, Any]
                             evidence_digest=evidence_digest,
                         )
                     con.execute(
-                        """UPDATE work_orders SET evidence_digest=?, approval_state='stale',
+                        """UPDATE work_orders SET evidence_digest=?, approval_state='checks_failed',
                            decision_reason='evidence_changed', current_approval_id=NULL,
                            updated_at=? WHERE id=?""",
                         (evidence_digest, now, wo["id"]),
                     )
                 else:
                     con.execute(
-                        """UPDATE work_orders SET evidence_digest=?, approval_state=?, updated_at=?
-                           WHERE id=?""",
-                        (
-                            evidence_digest,
-                            "stale" if wo["approval_state"] == "stale" else "none",
-                            now,
-                            wo["id"],
-                        ),
+                        """UPDATE work_orders SET evidence_digest=?, approval_state='checks_failed',
+                           updated_at=? WHERE id=?""",
+                        (evidence_digest, now, wo["id"]),
                     )
         return {"run_id": run_id, "status": result["status"], "evidence_digest": evidence_digest}
 
@@ -815,14 +810,18 @@ def request_changes(store: Store, wo_id: str, payload: dict[str, Any]) -> dict[s
         }
 
 
-_VALID_STATES = {"none", "pending_review", "approved", "stale", "changes_requested"}
+_VALID_STATES = {"none", "pending_review", "checks_failed", "approved", "stale", "changes_requested"}
+_ACTIONABLE_STATES = ["pending_review", "checks_failed"]
 
 
 def review_queue(store: Store, raw_query: dict[str, list[str]]) -> dict[str, Any]:
-    states_param = (raw_query.get("approval_state") or ["pending_review"])[0]
-    states = [s.strip() for s in states_param.split(",") if s.strip()]
-    if not states or any(s not in _VALID_STATES for s in states):
-        raise ApiError(400, "bad_request", detail=f"unknown approval_state in {states_param!r}")
+    if "approval_state" in raw_query:
+        states_param = raw_query["approval_state"][0]
+        states = [s.strip() for s in states_param.split(",") if s.strip()]
+        if not states or any(s not in _VALID_STATES for s in states):
+            raise ApiError(400, "bad_request", detail=f"unknown approval_state in {states_param!r}")
+    else:
+        states = list(_ACTIONABLE_STATES)
     try:
         limit = int((raw_query.get("limit") or ["50"])[0])
     except ValueError as exc:

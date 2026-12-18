@@ -782,6 +782,13 @@ def test_request_changes_loop() -> list[str]:
             fwo = client.get_work_order(fail_wo)
             failed_digest = fwo["evidence_digest"]
             assert failed_digest and fwo["candidate"]["status"] == "failed"
+            assert fwo["approval_state"] == "checks_failed", fwo["approval_state"]
+            fail_item = [
+                i for i in client.review_queue()["items"] if i["work_order_id"] == fail_wo
+            ]
+            assert len(fail_item) == 1, "failed checks must be actionable in default queue"
+            assert fail_item[0]["approval_state"] == "checks_failed"
+            assert fail_item[0]["required_checks_summary"] == {"required": 1, "passed": 0, "failed": 1}
             assert_api_error(
                 lambda: client.approve(
                     fail_wo, {"candidate_sha": baseline, "test_revision": rev, "evidence_digest": failed_digest}
@@ -800,7 +807,11 @@ def test_request_changes_loop() -> list[str]:
             )
             assert fres["work_order"]["approval_state"] == "changes_requested"
             assert fres["work_order"]["evidence_digest"] == failed_digest
-            notes.append("failed fresh evidence: approve 409 fresh_evidence_required, request_changes accepted")
+            assert fail_wo not in [i["work_order_id"] for i in client.review_queue()["items"]]
+            notes.append(
+                "failed fresh evidence: state checks_failed in default queue (summary failed=1), "
+                "approve 409 fresh_evidence_required, request_changes accepted then leaves queue"
+            )
     return notes
 
 
