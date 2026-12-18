@@ -2,7 +2,7 @@
 <style>
 body{background:#08090d;color:#e0e6f0;font:16px/1.55 'Segoe UI',Arial;margin:0}header,section,main{max-width:1360px;margin:auto;padding:20px 4%}header{display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #283040}b,summary{color:#00d4ff}small,code,header,pre{font:14px/1.6 Consolas,monospace}small,code,.loc{color:#acb8cc}h1,h2{margin:6px 0;font-weight:600}h2{font-size:21px}main{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:26px;padding-top:0}aside,article{background:#0e1018;border:1px solid #283040;min-width:0}aside{align-self:start;padding:22px;position:sticky;top:10px}pre{overflow:auto;margin:0;padding:14px 0;font-size:13px}pre div{padding:0 12px;min-width:max-content}.add{background:#0c3027;color:#9ff4cc}.del{background:#391926;color:#ffb8c8}.loc{background:#151822}summary,button,select{cursor:pointer;padding:12px;font:inherit;background:#151822}button,select{color:inherit;border:1px solid #42516a;border-radius:4px}button{width:100%;background:#00d4ff;color:#08090d;font-weight:bold}button:disabled{background:#232936;color:#b5becd;cursor:default}button:enabled:hover,select:hover{border-color:white}details{border-top:1px solid #283040}aside p{overflow-wrap:anywhere}aside details{margin-top:20px}aside summary{background:none;padding-left:0}hr{border:0;border-top:1px solid #283040;margin:20px 0}@media(max-width:850px){main{display:flex;flex-direction:column-reverse}aside{position:static;align-self:stretch}header{flex-wrap:wrap}h1{font-size:24px}}
 </style>
-<header><span><b>∅ NULL</b> / Operator review</span><label>Demo state <select id=mode><option>Ready for review</option><option>Test revision changed</option><option>Candidate changed</option></select></label></header>
+<header><span><b>∅ NULL</b> / Operator review</span><label>Demo state <select id=mode><option>Ready for review</option><option>Test revision changed</option><option>Candidate changed</option><option>Evidence replaced</option><option>Identical retry</option></select></label></header>
 <section><small>starhound / null · prototype/shell_session</small><h1>Preserve terminal titles and hyperlinks</h1>Keep non-133 OSC sequences byte-for-byte while extracting prompt markers.</section>
 <main><article><details open><summary>pty_blocks.py · patch excerpt</summary><pre><div class="loc">@@ -80,3 +80,3 @@ class OscScanner:</div><div class="">                 if b == 0x07:          # BEL terminator</div><div class="del">-                    self._finish_osc(bytes(self.buf))</div><div class="add">+                    self._finish_osc(bytes(self.buf), b&quot;\x07&quot;)</div><div class="">                     self.state = &quot;text&quot;</div><div class="loc">@@ -88,3 +88,3 @@ class OscScanner:</div><div class="">                 if b == ord(&quot;\\&quot;):</div><div class="del">-                    self._finish_osc(bytes(self.buf))</div><div class="add">+                    self._finish_osc(bytes(self.buf), b&quot;\x1b\\&quot;)</div><div class="">                     self.state = &quot;text&quot;</div><div class="loc">@@ -100,11 +100,16 @@ class OscScanner:</div><div class=""> </div><div class="del">-    def _finish_osc(self, payload: bytes) -&gt; None:</div><div class="del">-        if not payload.startswith(b&quot;133;&quot;):</div><div class="del">-            self.osc_other.append(payload)</div><div class="add">+    def _finish_osc(self, payload: bytes, terminator: bytes) -&gt; None:</div><div class="add">+        if payload.startswith(b&quot;133;&quot;):</div><div class="add">+            body = payload[4:].decode(&quot;ascii&quot;, &quot;replace&quot;)</div><div class="add">+            parts = body.split(&quot;;&quot;)</div><div class="add">+            code = parts[0] or &quot;?&quot;</div><div class="add">+            args = parts[1:]</div><div class="add">+            self.markers.append(Marker(code=code, args=args, text_pos=len(self.text), raw=payload))</div><div class="">             return</div><div class="del">-        body = payload[4:].decode(&quot;ascii&quot;, &quot;replace&quot;)</div><div class="del">-        parts = body.split(&quot;;&quot;)</div><div class="del">-        code = parts[0] or &quot;?&quot;</div><div class="del">-        args = parts[1:]</div><div class="del">-        self.markers.append(Marker(code=code, args=args, text_pos=len(self.text), raw=payload))</div><div class="add">+        # Non-133 OSC (titles, hyperlinks, clipboard, etc.) is viewport data,</div><div class="add">+        # not ours to swallow: keep the sequence byte-exact in the text stream.</div><div class="add">+        # The viewport should consume Session.raw anyway; this keeps the</div><div class="add">+        # observer stream lossless for debugging and fallback rendering.</div><div class="add">+        self.osc_other.append(payload)</div><div class="add">+        self.text.extend(b&quot;\x1b]&quot; + payload + terminator)</div></pre></details></article>
 <aside aria-live=polite>
@@ -20,22 +20,26 @@ body{background:#08090d;color:#e0e6f0;font:16px/1.55 'Segoe UI',Arial;margin:0}h
 <hr><small>Local simulation · no merge or write</small></aside></main>
 <script>
 const $=id=>document.getElementById(id);
-function paint(i){
- const stale=i===1||i===2;
- $('statusText').textContent=stale?'Approval stale':i===3?'Approved locally':'Awaiting approval';
+function paint(i, decided=false){
+ const missing=i===1||i===2;
+ const replaced=i===3;
+ const approved=decided||i===4;
+ const evidence=missing?'Pending':replaced?'E2':'E1';
+ $('statusText').textContent=approved?'Approved locally':missing||replaced?'Approval stale':'Awaiting approval';
  $('revision').textContent='Candidate code · '+(i===2?'Modified (demo)':'9c8d7cb');
  $('tests').textContent='Test revision · '+(i===1?'New pin (demo)':'9c8d7cb');
- $('result').textContent=stale?'Rerun required':'Passed';
- $('result').style.color=stale?'#ffb800':'#00ff88';
- $('reason').textContent=[
+ $('result').textContent=missing?'Rerun required':'Passed · Evidence '+evidence+' (demo)';
+ $('result').style.color=missing?'#ffb800':'#00ff88';
+ $('reason').textContent=decided?'Approved '+evidence+'.'+(replaced?' The previous E1 approval remains in history.':''):[
   'The candidate passed the pinned regression test.',
   'Code is unchanged. The old approval covers only tests from 9c8d7cb. Run the new test revision before approving.',
   'The candidate changed. Test the new commit against the pinned check before approving.',
-  'Approval covers this candidate and this test revision only.'
+  'Checks reran; review the new results. Code and tests are unchanged. The previous approval covers E1, not E2.',
+  'Identical submission retried. The original E1 approval still applies.'
  ][i];
- $('approve').disabled=i!==0;
- $('approve').textContent=stale?'New evidence required':i===3?'Approved · 9c8d7cb':'Approve 9c8d7cb';
+ $('approve').disabled=missing||approved;
+ $('approve').textContent=missing?'New evidence required':(approved?'Approved':'Approve')+' · 9c8d7cb / '+evidence;
 }
 $('mode').onchange=()=>paint($('mode').selectedIndex);
-$('approve').onclick=()=>paint(3);paint(0);
+$('approve').onclick=()=>paint($('mode').selectedIndex,true);paint(0);
 </script></html>
