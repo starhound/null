@@ -1,7 +1,6 @@
 """Run with the factory_runner directory on PYTHONPATH, playwright-core on NODE_PATH."""
 import asyncio
 from session_daemon import SessionDaemon
-import os
 import subprocess
 import sys
 import tempfile
@@ -32,21 +31,8 @@ def run(role, name):
 with tempfile.TemporaryDirectory() as tmp:
     server, _ = create_server(Path(tmp) / 'review.db')
     url = f'http://127.0.0.1:{server.server_port}'
-    assets = {
-        '/review': ('text/html', (HERE / 'index.html').read_bytes()),
-        '/review/panel.js': ('text/javascript', (HERE / 'panel.js').read_bytes()),
-        '/review/panel.css': ('text/css', (HERE / 'panel.css').read_bytes()),
-    }
-
-    modules = Path(os.environ['NODE_PATH'])
-    for name, rel in {
-        'htmx.js': 'htmx.org/dist/htmx.min.js', 'xterm.js': '@xterm/xterm/lib/xterm.js',
-        'xterm.css': '@xterm/xterm/css/xterm.css', 'fit.js': '@xterm/addon-fit/lib/addon-fit.js',
-        'webgl.js': '@xterm/addon-webgl/lib/addon-webgl.js',
-    }.items():
-        mime = 'text/css' if name.endswith('.css') else 'text/javascript'
-        assets['/review/' + name] = (mime, (modules / rel).read_bytes())
-    assets['/review/terminal.js'] = ('text/javascript', (HERE / 'terminal.js').read_bytes())
+    from assets import Assets
+    assets = Assets(url)
     # Test-only same-origin adapter: expose list and attach, not session creation.
     loop = asyncio.new_event_loop()
     daemon = SessionDaemon(allowed_origin=url)
@@ -85,15 +71,13 @@ with tempfile.TemporaryDirectory() as tmp:
                 head = self.raw_requestline + str(self.headers).replace('\n', '\r\n').encode('latin1')
                 asyncio.run_coroutine_threadsafe(handoff(self.connection.dup(), head), loop).result(90)
                 return
-            if path not in assets:
+            asset = assets.get(path, authenticated=True)  # Disposable loopback fixture only.
+            if asset is None:
                 return super().do_GET()
-            mime, data = assets[path]
+            headers, data = asset
             self.send_response(200)
-            self.send_header('Content-Type', mime + '; charset=utf-8')
-            self.send_header('Content-Security-Policy', "default-src 'self'; object-src 'none'; "
-                             "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
-            self.send_header('X-Content-Type-Options', 'nosniff')
-            self.send_header('Cache-Control', 'no-store')
+            for key, value in headers.items():
+                self.send_header(key, value)
             self.end_headers()
             self.wfile.write(data)
 

@@ -7,12 +7,9 @@ const code=fs.readFileSync(0,'utf8');
  const browser=await chromium.launch({executablePath:process.env.CHROME||'/usr/bin/google-chrome'});
  try {
   const page=await browser.newPage();page.setDefaultTimeout(6000);
-  // Only the two static assets are supplied locally. Every API response is real.
-  for(const [path,file,type] of [['/launch','launch.html','text/html'],['/launch.js','launch.js','text/javascript']]){
-   await page.route(origin+path,route=>route.fulfill({path:__dirname+'/'+file,contentType:type,
-    headers:{'Cache-Control':'no-store','Referrer-Policy':'no-referrer',
-     'Content-Security-Policy':"default-src 'none'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"}}));
-  }
+  assert.equal((await page.request.get(origin+'/review')).status(),401);
+  assert.equal((await page.request.get(origin+'/review/panel.js')).status(),401);
+  const review=page.waitForResponse(r=>r.url()===origin+'/review'&&r.status()===200);
   const exchange=page.waitForResponse(r=>r.url()===origin+'/auth/bootstrap');
   await page.goto(origin+'/launch#'+code,{waitUntil:'commit'});
   const response=await exchange;
@@ -20,7 +17,11 @@ const code=fs.readFileSync(0,'utf8');
   assert.equal(await response.request().headerValue('origin'),origin);
   assert.equal(await response.request().headerValue('referer'),null);
   await page.waitForURL(origin+'/review');
-  assert.equal(await page.innerText('body'),'Review');
+  await page.waitForSelector('#sessions');
+  const policy=await (await review).headerValue('content-security-policy');
+  assert.equal(policy.split('; ').find(d=>d.startsWith('connect-src')),
+    "connect-src 'self' "+origin.replace('http:', 'ws:'));
+  await page.waitForFunction(()=>document.querySelector('#sessions').textContent==='No active sessions');
   assert.equal(await page.evaluate(async()=> (await fetch('/sessions')).status),200);
   const history=await (await page.context().newCDPSession(page)).send('Page.getNavigationHistory');
   assert.ok(history.entries.every(entry=>!entry.url.includes(code)));
